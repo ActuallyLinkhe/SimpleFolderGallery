@@ -28,6 +28,6 @@ jobs:
         with:
           tag_name: v${{ inputs.version }}
           target_commitish: ${{ github.sha }}
-          name: Simple Folder Gallery v${{ inputs.version }}
+          name: v${{ inputs.version }}
           files: dist/Simple Folder Gallery.exe
           fail_on_unmatched_files: true
