@@ -4,201 +4,386 @@ from pathlib import Path
 from collections import OrderedDict
 from PySide6.QtCore import Qt, QEvent, QRect, QTimer, QPointF, QRectF, Signal, QObject, QRunnable, QThreadPool, Slot, QSettings, QSize, QPoint
 from PySide6.QtGui import QPainter, QColor, QImageReader, QPixmap, QCursor, QImage, QKeySequence, QPalette, QPen, QShortcut, QIcon
-from PySide6.QtWidgets import (QApplication, QWidget, QMainWindow, QVBoxLayout, QHBoxLayout, QPushButton, QComboBox, QSlider, QLabel, QFileDialog, QAbstractScrollArea, QDialog, QDialogButtonBox, QFormLayout, QSpinBox, QMessageBox, QListWidget, QListWidgetItem, QAbstractItemView, QMenu, QToolButton, QSizePolicy)
+from PySide6.QtWidgets import (
+    QApplication,
+    QWidget,
+    QMainWindow,
+    QVBoxLayout,
+    QHBoxLayout,
+    QPushButton,
+    QComboBox,
+    QSlider,
+    QLabel,
+    QFileDialog,
+    QAbstractScrollArea,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QSpinBox,
+    QMessageBox,
+    QListWidget,
+    QListWidgetItem,
+    QAbstractItemView,
+    QMenu,
+    QToolButton,
+    QSizePolicy
+)
+
 
 def natural(s):
-    return tuple((1,int(x)) if x.isdigit() else (0,x.casefold()) for x in re.split(r'(\d+)',s))
-def folder_key(s):
-    m=re.match(r'^\[(\d+)(?:-(\d+))?\]',s)
-    return (int(m[1]),int(m[2] or -1),natural(s)) if m else (float('inf'),0,natural(s))
-def page_key(p):
-    m=re.search(r'(\d+)$',p.stem)
-    return (int(m[1]) if m else float('inf'),natural(p.name))
+    return tuple((1, int(x)) if x.isdigit() else (0, x.casefold()) for x in re.split(r'(\d+)', s))
 
-MODIFIERS = {'Ctrl': Qt.KeyboardModifier.ControlModifier, 'Shift': Qt.KeyboardModifier.ShiftModifier, 'Alt': Qt.KeyboardModifier.AltModifier, 'Meta': Qt.KeyboardModifier.MetaModifier}
-BUTTONS = {'Middle mouse button': Qt.MouseButton.MiddleButton, 'Mouse 4': Qt.MouseButton.BackButton, 'Mouse 5': Qt.MouseButton.ForwardButton}
-KEY_NAMES = {int(Qt.Key.Key_Control): 'Ctrl', int(Qt.Key.Key_Shift): 'Shift', int(Qt.Key.Key_Alt): 'Alt', int(Qt.Key.Key_Meta): 'Meta'}
+
+def folder_key(s):
+    m = re.match(r'^\[(\d+)(?:-(\d+))?\]', s)
+    return (int(m[1]), int(m[2] or - 1), natural(s)) if m else (float('inf'), 0, natural(s))
+
+
+def page_key(p):
+    m = re.search(r'(\d+)$', p.stem)
+    return (int(m[1]) if m else float('inf'), natural(p.name))
+
+MODIFIERS = {
+    'Ctrl': Qt.KeyboardModifier.ControlModifier,
+    'Shift': Qt.KeyboardModifier.ShiftModifier,
+    'Alt': Qt.KeyboardModifier.AltModifier,
+    'Meta': Qt.KeyboardModifier.MetaModifier
+}
+BUTTONS = {
+    'Middle mouse button': Qt.MouseButton.MiddleButton,
+    'Mouse 4': Qt.MouseButton.BackButton,
+    'Mouse 5': Qt.MouseButton.ForwardButton
+}
+KEY_NAMES = {
+    int(Qt.Key.Key_Control): 'Ctrl',
+    int(Qt.Key.Key_Shift): 'Shift',
+    int(Qt.Key.Key_Alt): 'Alt',
+    int(Qt.Key.Key_Meta): 'Meta'
+}
 EMPTY_TEXT = 'Choose the parent folder to start reading.\nDouble click to open a parent folder.'
 
 DEFAULTS = {'zoom': 'Ctrl', 'pan': 'Middle mouse button', 'vertical': 'Shift', 'horizontal': 'Alt'}
 
+
 def binding_name(value):
-    if not value: return 'Unbound'
+    if not value:
+        return 'Unbound'
     if value.startswith('Key:'):
-        key=int(value[4:]); return KEY_NAMES.get(key, QKeySequence(key).toString() or str(key))
+        key = int(value[4:])
+        return KEY_NAMES.get(key, QKeySequence(key).toString() or str(key))
     return value
+
 
 class DecodeSignals(QObject):
     done = Signal(int, int, QImage)
 
+
 class Decode(QRunnable):
+
     def __init__(self, generation, index, path):
-        super().__init__(); self.generation=generation; self.index=index; self.path=path; self.signals=DecodeSignals()
+        super().__init__()
+        self.generation = generation
+        self.index = index
+        self.path = path
+        self.signals = DecodeSignals()
+
     def run(self):
-        reader=QImageReader(str(self.path)); reader.setAutoTransform(True)
+        reader = QImageReader(str(self.path))
+        reader.setAutoTransform(True)
         # Decode at native resolution; never set a screen-dependent scaled size.
-        self.signals.done.emit(self.generation,self.index,reader.read())
+        self.signals.done.emit(self.generation, self.index, reader.read())
+
 
 def scan_folder(root, formats, initial_image, cancelled):
-    groups=[]
-    for directory,_,names in os.walk(root):
-        if cancelled.is_set(): return None
-        files=[]
+    # Runs off the UI thread; only return plain page data, never Qt widgets.
+    groups = []
+    for directory, _, names in os.walk(root):
+        if cancelled.is_set():
+            return None
+        files = []
         for name in names:
-            if cancelled.is_set(): return None
+            if cancelled.is_set():
+                return None
             if Path(name).suffix.lower().lstrip('.') in formats:
-                files.append(Path(directory)/name)
-        if initial_image is not None and Path(directory)==root and initial_image not in files:
+                files.append(Path(directory) / name)
+        if initial_image is not None and Path(directory) == root and initial_image not in files:
             files.append(initial_image)
-        if files: groups.append((Path(directory).relative_to(root),sorted(files,key=page_key)))
-    if cancelled.is_set(): return None
-    groups.sort(key=lambda g:tuple(folder_key(s) for s in g[0].parts))
-    pages=[]; entries=[]; index=0
-    target=os.path.normcase(str(initial_image)) if initial_image is not None else None
-    for group,(folder,files) in enumerate(groups):
-        if cancelled.is_set(): return None
-        entries.append((str(folder) if folder.parts else '(Root folder)',len(pages)))
-        for i,f in enumerate(files):
-            if cancelled.is_set(): return None
-            if target is not None and os.path.normcase(str(f))==target: index=len(pages)
-            pages.append((f,group,i+1,len(files)))
-    return pages,entries,index
+        if files:
+            groups.append((Path(directory).relative_to(root), sorted(files, key=page_key)))
+    if cancelled.is_set():
+        return None
+    groups.sort(key=lambda g: tuple(folder_key(s) for s in g[0].parts))
+    pages = []
+    entries = []
+    index = 0
+    target = os.path.normcase(str(initial_image)) if initial_image is not None else None
+    for group, (folder, files) in enumerate(groups):
+        if cancelled.is_set():
+            return None
+        entries.append((str(folder) if folder.parts else '(Root folder)', len(pages)))
+        for i, f in enumerate(files):
+            if cancelled.is_set():
+                return None
+            if target is not None and os.path.normcase(str(f)) == target:
+                index = len(pages)
+            pages.append((f, group, i + 1, len(files)))
+    return pages, entries, index
 
 
 class Gallery(QWidget):
     step = Signal(int)
     zoomStep = Signal(int)
     openRequested = Signal()
+
     def __init__(self):
-        super().__init__(); self.pix=QPixmap(); self.zoom=100; self.offset=QPointF(); self.drag=None; self.wheel=0; self.mode=None; self.error=EMPTY_TEXT
-        self.fixed_resize=None; self.fixed=False; self.fullscreen=False; self.has_pages=False; self.has_parent=False; self.bindings=DEFAULTS.copy(); self.held=set(); self.setMouseTracking(True); self.setFocusPolicy(Qt.FocusPolicy.StrongFocus); self.setMinimumSize(100,100)
-    def load(self,path,image):
-        self.pix=QPixmap.fromImage(image); self.error='Unable to load: '+path.name; self.offset=QPointF(); self.invalidate()
+        super().__init__()
+        self.pix = QPixmap()
+        self.zoom = 100
+        self.offset = QPointF()
+        self.drag = None
+        self.wheel = 0
+        self.mode = None
+        self.error = EMPTY_TEXT
+        self.fixed_resize = None
+        self.fixed = False
+        self.fullscreen = False
+        self.has_pages = False
+        self.has_parent = False
+        self.bindings = DEFAULTS.copy()
+        self.held = set()
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMinimumSize(100, 100)
+
+    def load(self, path, image):
+        self.pix = QPixmap.fromImage(image)
+        self.error = 'Unable to load: ' + path.name
+        self.offset = QPointF()
+        self.invalidate()
+
     def invalidate(self):
         self.update()
+
     def dimensions(self):
-        if self.pix.isNull(): return 0,0
-        w,h=self.pix.width(),self.pix.height(); scale=min(self.width()/w,self.height()/h)*(100 if self.fixed else self.zoom)/100
-        return w*scale,h*scale
-    def clamp(self):
-        w,h=self.dimensions(); x=max(0,(w-self.width())/2); y=max(0,(h-self.height())/2)
-        self.offset=QPointF(max(-x,min(x,self.offset.x())),max(-y,min(y,self.offset.y())))
-    def set_zoom(self,v):
-        self.offset=self.offset*(v/self.zoom); self.zoom=v; self.clamp(); self.invalidate()
-    def paintEvent(self,e):
-        p=QPainter(self); p.fillRect(self.rect(),QColor('#000000' if self.fullscreen or self.fixed else '#171717'))
         if self.pix.isNull():
-            if self.fullscreen: return
-            p.setPen(QColor('#aaa')); p.drawText(self.rect(),Qt.AlignmentFlag.AlignCenter,self.error); return
-        w,h=self.dimensions(); self.clamp(); p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            return 0, 0
+        w, h = self.pix.width(), self.pix.height()
+        scale = min(self.width() / w, self.height() / h) * (100 if self.fixed else self.zoom) / 100
+        return w * scale, h * scale
+
+    def clamp(self):
+        w, h = self.dimensions()
+        x = max(0, (w - self.width()) / 2)
+        y = max(0, (h - self.height()) / 2)
+        self.offset = QPointF(max(-x, min(x, self.offset.x())), max(-y, min(y, self.offset.y())))
+
+    def set_zoom(self, v):
+        self.offset = self.offset * (v / self.zoom)
+        self.zoom = v
+        self.clamp()
+        self.invalidate()
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor('#000000' if self.fullscreen or self.fixed else '#171717'))
+        if self.pix.isNull():
+            if self.fullscreen:
+                return
+            p.setPen(QColor('#aaa'))
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self.error)
+            return
+        w, h = self.dimensions()
+        self.clamp()
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         # Render directly from the original-resolution pixmap at every zoom level.
-        p.drawPixmap(QRectF((self.width()-w)/2+self.offset.x(),(self.height()-h)/2+self.offset.y(),w,h),self.pix,QRectF(self.pix.rect()))
-    def resizeEvent(self,e): self.clamp(); self.invalidate()
-    def wheelEvent(self,e):
-        if self.fixed: e.accept(); return
-        mods=e.modifiers()
-        mode=next((k for k in ('zoom','vertical','horizontal') if self.active(self.bindings[k],mods,e.buttons())), 'page')
-        if mode!=self.mode: self.wheel=0; self.mode=mode
-        delta=e.angleDelta().y() or e.angleDelta().x()
-        if mode in ('vertical','horizontal'):
-            amount=delta/120*80
-            self.offset+=QPointF(amount if mode=='horizontal' else 0, amount if mode=='vertical' else 0)
-            self.clamp(); self.update()
-        elif delta:
-            self.wheel+=delta
-            while abs(self.wheel)>=120:
-                direction=1 if self.wheel>0 else -1; self.wheel-=direction*120
-                if mode=='zoom': self.zoomStep.emit(direction)
-                else: self.step.emit(-direction)
-        e.accept()
-    def active(self,value,mods,buttons):
-        if value in MODIFIERS: return bool(mods & MODIFIERS[value])
-        if value in BUTTONS: return bool(buttons & BUTTONS[value])
-        return bool(value and value in self.held)
-    def keyPressEvent(self,e):
-        if self.fixed: e.accept(); return
-        self.held.add(KEY_NAMES.get(e.key(),f'Key:{e.key()}')); e.accept()
-    def keyReleaseEvent(self,e):
-        if self.fixed: e.accept(); return
-        if not e.isAutoRepeat(): self.held.discard(KEY_NAMES.get(e.key(),f'Key:{e.key()}'))
-        e.accept()
-    def focusOutEvent(self,e):
-        self.held.clear(); self.drag=None; self.fixed_resize=None; self.unsetCursor(); super().focusOutEvent(e)
-    def fixed_edges(self, pos):
-        x,y=pos.x(),pos.y()
-        return (-1 if x<8 else 1 if x>=self.width()-8 else 0,
-                -1 if y<8 else 1 if y>=self.height()-8 else 0)
-    def fixed_resize_move(self, point):
-        edges,start,rect=self.fixed_resize
-        ex,ey=edges; delta=point-start; ratio=self.window().fixed_ratio
-        dw=ex*delta.x(); dh=ey*delta.y()
-        if ex and ey:
-            h=rect.height()+(dw/ratio+dh)/2
-        elif ex: h=rect.height()+dw/ratio
-        else: h=rect.height()+dh
-        h=round(max(self.window().base_min_height,min(h,16777215/max(1,ratio))))
-        w=max(1,round(h*ratio))
-        x=rect.x()+ (rect.width()-w if ex<0 else 0 if ex>0 else (rect.width()-w)//2)
-        y=rect.y()+ (rect.height()-h if ey<0 else 0 if ey>0 else (rect.height()-h)//2)
-        self.window().setGeometry(x,y,w,h)
-    def fixed_cursor(self, edges):
-        x,y=edges
-        shape=(Qt.CursorShape.SizeFDiagCursor if x==y else Qt.CursorShape.SizeBDiagCursor) if x and y else Qt.CursorShape.SizeHorCursor if x else Qt.CursorShape.SizeVerCursor if y else Qt.CursorShape.ArrowCursor
-        self.setCursor(shape)
-    def mousePressEvent(self,e):
+        p.drawPixmap(
+            QRectF(
+                (self.width() - w) / 2 + self.offset.x(),
+                (self.height() - h) / 2 + self.offset.y(),
+                w,
+                h
+            ),
+            self.pix,
+            QRectF(self.pix.rect())
+        )
+
+    def resizeEvent(self, e):
+        self.clamp()
+        self.invalidate()
+
+    def wheelEvent(self, e):
         if self.fixed:
-            if e.button()==Qt.MouseButton.RightButton:
-                self.window().toggle_fixed(); e.accept(); return
-            if e.button()==Qt.MouseButton.LeftButton:
-                edges=self.fixed_edges(e.position())
+            e.accept()
+            return
+        mods = e.modifiers()
+        mode = next((k for k in ('zoom', 'vertical', 'horizontal') if self.active(self.bindings[k], mods, e.buttons())), 'page')
+        if mode != self.mode:
+            self.wheel = 0
+            self.mode = mode
+        delta = e.angleDelta().y() or e.angleDelta().x()
+        if mode in ('vertical', 'horizontal'):
+            amount = delta / 120 * 80
+            self.offset += QPointF(amount if mode == 'horizontal' else 0, amount if mode == 'vertical' else 0)
+            self.clamp()
+            self.update()
+        elif delta:
+            self.wheel += delta
+            while abs(self.wheel) >= 120:
+                direction = 1 if self.wheel > 0 else -1
+                self.wheel -= direction * 120
+                if mode == 'zoom':
+                    self.zoomStep.emit(direction)
+                else:
+                    self.step.emit(-direction)
+        e.accept()
+
+    def active(self, value, mods, buttons):
+        if value in MODIFIERS:
+            return bool(mods & MODIFIERS[value])
+        if value in BUTTONS:
+            return bool(buttons & BUTTONS[value])
+        return bool(value and value in self.held)
+
+    def keyPressEvent(self, e):
+        if self.fixed:
+            e.accept()
+            return
+        self.held.add(KEY_NAMES.get(e.key(),f'Key:{e.key()}'))
+        e.accept()
+
+    def keyReleaseEvent(self, e):
+        if self.fixed:
+            e.accept()
+            return
+        if not e.isAutoRepeat():
+            self.held.discard(KEY_NAMES.get(e.key(),f'Key:{e.key()}'))
+        e.accept()
+
+    def focusOutEvent(self, e):
+        self.held.clear()
+        self.drag = None
+        self.fixed_resize = None
+        self.unsetCursor()
+        super().focusOutEvent(e)
+
+    def fixed_edges(self, pos):
+        x, y = pos.x(), pos.y()
+        return (-1 if x < 8 else 1 if x >= self.width() - 8 else 0,
+                -1 if y < 8 else 1 if y >= self.height() - 8 else 0)
+
+    def fixed_resize_move(self, point):
+        edges, start, rect = self.fixed_resize
+        ex, ey = edges
+        delta = point - start
+        ratio = self.window().fixed_ratio
+        dw = ex * delta.x()
+        dh = ey * delta.y()
+        if ex and ey:
+            h = rect.height() + (dw / ratio + dh) / 2
+        elif ex:
+            h = rect.height() + dw / ratio
+        else:
+            h = rect.height() + dh
+        h = round(max(self.window().base_min_height, min(h, 16777215 / max(1, ratio))))
+        w = max(1, round(h * ratio))
+        x = rect.x() + (rect.width() - w if ex < 0 else 0 if ex > 0 else (rect.width() - w) // 2)
+        y = rect.y() + (rect.height() - h if ey < 0 else 0 if ey > 0 else (rect.height() - h) // 2)
+        self.window().setGeometry(x, y, w, h)
+
+    def fixed_cursor(self, edges):
+        x, y = edges
+        shape = (Qt.CursorShape.SizeFDiagCursor if x == y else Qt.CursorShape.SizeBDiagCursor) if x and y else Qt.CursorShape.SizeHorCursor if x else Qt.CursorShape.SizeVerCursor if y else Qt.CursorShape.ArrowCursor
+        self.setCursor(shape)
+
+    def mousePressEvent(self, e):
+        if self.fixed:
+            if e.button() == Qt.MouseButton.RightButton:
+                self.window().toggle_fixed()
+                e.accept()
+                return
+            if e.button() == Qt.MouseButton.LeftButton:
+                edges = self.fixed_edges(e.position())
                 if any(edges):
-                    self.fixed_resize=(edges,e.globalPosition().toPoint(),QRect(self.window().geometry()))
-                    self.fixed_cursor(edges); e.accept(); return
-                self.drag=e.globalPosition().toPoint()-self.window().frameGeometry().topLeft()
+                    self.fixed_resize = (
+                        edges,
+                        e.globalPosition().toPoint(),
+                        QRect(self.window().geometry())
+                    )
+                    self.fixed_cursor(edges)
+                    e.accept()
+                    return
+                self.drag = e.globalPosition().toPoint() - self.window().frameGeometry().topLeft()
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
-            e.accept(); return
+            e.accept()
+            return
         self.setFocus()
         if e.button() == Qt.MouseButton.LeftButton:
-            if self.has_pages: self.step.emit(1)
-            e.accept(); return
+            if self.has_pages:
+                self.step.emit(1)
+            e.accept()
+            return
         if e.button() == Qt.MouseButton.RightButton:
-            if self.has_pages: self.step.emit(-1)
-            e.accept(); return
-        if self.active(self.bindings['pan'],e.modifiers(),e.buttons()):
-            self.drag=e.position(); self.setCursor(Qt.CursorShape.ClosedHandCursor); e.accept()
-    def mouseDoubleClickEvent(self,e):
+            if self.has_pages:
+                self.step.emit(-1)
+            e.accept()
+            return
+        if self.active(self.bindings['pan'], e.modifiers(), e.buttons()):
+            self.drag = e.position()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            e.accept()
+
+    def mouseDoubleClickEvent(self, e):
         if self.fixed:
-            if e.button()==Qt.MouseButton.LeftButton:
-                self.drag=None; self.fixed_resize=None; self.unsetCursor()
+            if e.button() == Qt.MouseButton.LeftButton:
+                self.drag = None
+                self.fixed_resize = None
+                self.unsetCursor()
                 self.window().maximize_fixed_image()
-            e.accept(); return
-        if e.button()==Qt.MouseButton.LeftButton and not self.has_parent:
-            self.openRequested.emit(); e.accept(); return
+            e.accept()
+            return
+        if e.button() == Qt.MouseButton.LeftButton and not self.has_parent:
+            self.openRequested.emit()
+            e.accept()
+            return
         self.mousePressEvent(e)
-    def mouseMoveEvent(self,e):
+
+    def mouseMoveEvent(self, e):
         if self.fixed:
             if self.fixed_resize is not None and e.buttons() & Qt.MouseButton.LeftButton:
                 self.fixed_resize_move(e.globalPosition().toPoint())
             elif self.drag is not None and e.buttons() & Qt.MouseButton.LeftButton:
-                self.window().move(e.globalPosition().toPoint()-self.drag)
-            else: self.fixed_cursor(self.fixed_edges(e.position()))
-            e.accept(); return
-        if self.active(self.bindings['pan'],e.modifiers(),e.buttons()):
+                self.window().move(e.globalPosition().toPoint() - self.drag)
+            else:
+                self.fixed_cursor(self.fixed_edges(e.position()))
+            e.accept()
+            return
+        if self.active(self.bindings['pan'], e.modifiers(), e.buttons()):
             if self.drag is not None:
-                self.offset+=e.position()-self.drag; self.clamp(); self.update()
-            self.drag=e.position(); self.setCursor(Qt.CursorShape.ClosedHandCursor)
-        else: self.drag=None; self.unsetCursor()
-    def mouseReleaseEvent(self,e):
+                self.offset += e.position() - self.drag
+                self.clamp()
+                self.update()
+            self.drag = e.position()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        else:
+            self.drag = None
+            self.unsetCursor()
+
+    def mouseReleaseEvent(self, e):
         if self.fixed:
-            if e.button()==Qt.MouseButton.LeftButton:
-                self.drag=None; self.fixed_resize=None; self.fixed_cursor(self.fixed_edges(e.position()))
-            e.accept(); return
-        if not self.active(self.bindings['pan'],e.modifiers(),e.buttons()):
-            self.drag=None; self.unsetCursor()
+            if e.button() == Qt.MouseButton.LeftButton:
+                self.drag = None
+                self.fixed_resize = None
+                self.fixed_cursor(self.fixed_edges(e.position()))
+            e.accept()
+            return
+        if not self.active(self.bindings['pan'], e.modifiers(), e.buttons()):
+            self.drag = None
+            self.unsetCursor()
 
 
 class CaptionButton(QToolButton):
     """Draw simple caption glyphs at the center of a standard Qt button."""
+
     def __init__(self, kind, parent=None):
         super().__init__(parent)
         self.kind = kind
@@ -221,23 +406,24 @@ class CaptionButton(QToolButton):
         p.setPen(pen)
         x, y = self.width() // 2, self.height() // 2
         if self.kind == 'minimize':
-            p.drawLine(x-4, y, x+4, y)
+            p.drawLine(x - 4, y, x + 4, y)
         elif self.kind == 'maximize':
-            p.drawRect(x-4, y-4, 8, 8)
+            p.drawRect(x - 4, y - 4, 8, 8)
         elif self.kind == 'restore':
-            p.drawLine(x-2,y-4,x-2,y-6)
-            p.drawLine(x-2,y-6,x+5,y-6)
-            p.drawLine(x+5,y-6,x+5,y+1)
-            p.drawLine(x+5,y+1,x+3,y+1)
-            p.drawRect(x-5, y-3, 8, 8)
+            p.drawLine(x - 2, y - 4, x - 2, y - 6)
+            p.drawLine(x - 2, y - 6, x + 5, y - 6)
+            p.drawLine(x + 5, y - 6, x + 5, y + 1)
+            p.drawLine(x + 5, y + 1, x + 3, y + 1)
+            p.drawRect(x - 5, y - 3, 8, 8)
         else:
-            p.drawLine(x-4, y-4, x+4, y+4)
-            p.drawLine(x-4, y+4, x+4, y-4)
+            p.drawLine(x - 4, y - 4, x + 4, y + 4)
+            p.drawLine(x - 4, y + 4, x + 4, y - 4)
         p.end()
 
 
 class HeaderText(QPushButton):
     """One text renderer for the caption and all menu triggers."""
+
     def __init__(self, text, parent, caption=False):
         super().__init__(text, parent)
         self.caption = caption
@@ -294,12 +480,14 @@ class HeaderText(QPushButton):
 
 
 class TitleBar(QWidget):
+
     def __init__(self, window, dialog=False):
         super().__init__(window)
         self.window = window
         self.dialog = dialog
         self.setFixedHeight(26)
-        if not dialog: self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        if not dialog:
+            self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         row = QHBoxLayout(self)
         row.setContentsMargins(8, 0, 0, 0)
         row.setSpacing(0)
@@ -319,14 +507,16 @@ class TitleBar(QWidget):
             ('Maximize / Restore', 'maximize', self.toggle_maximized),
             ('Close', 'close', window.close),
         ):
-            if dialog and icon != 'close': continue
+            if dialog and icon != 'close':
+                continue
             button = CaptionButton(icon, self)
             button.setToolTip(name)
             button.setAccessibleName(name)
             button.clicked.connect(action)
             row.addWidget(button)
             self.caption_buttons.append(button)
-            if name.startswith('Maximize'): self.max_button = button
+            if name.startswith('Maximize'):
+                self.max_button = button
 
     def update_title(self, text):
         self.title.setText(text)
@@ -338,7 +528,8 @@ class TitleBar(QWidget):
         return sum(button.width() for button in self.caption_buttons)
 
     def update_header_items(self):
-        if self.dialog: return
+        if self.dialog:
+            return
         available = self.width() - self.controls_width()
         show_title = available >= self.title.width() + 18
         show_menus = show_title and available >= self.title.width() + 18 + sum(b.width() for b in self.menu_buttons)
@@ -354,7 +545,8 @@ class TitleBar(QWidget):
         self.update_header_items()
 
     def minimumSizeHint(self):
-        if self.dialog: return super().minimumSizeHint()
+        if self.dialog:
+            return super().minimumSizeHint()
         hint = super().minimumSizeHint()
         hint.setWidth(self.controls_width())
         return hint
@@ -371,349 +563,569 @@ class TitleBar(QWidget):
         return menu
 
     def toggle_maximized(self):
-        if self.window.isMaximized(): self.window.showNormal()
-        else: self.window.showMaximized()
+        if self.window.isMaximized():
+            self.window.showNormal()
+        else:
+            self.window.showMaximized()
 
     def sync_state(self):
-        if self.dialog: return
+        if self.dialog:
+            return
         self.max_button.kind = 'restore' if self.window.isMaximized() else 'maximize'
         self.max_button.update()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             handle = self.window.windowHandle()
-            if handle: handle.startSystemMove()
+            if handle:
+                handle.startSystemMove()
             event.accept()
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            if not self.dialog: self.toggle_maximized()
+            if not self.dialog:
+                self.toggle_maximized()
             event.accept()
 
 
 class StyledDialog(QDialog):
+
     def __init__(self, parent, title):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
         self.setStyleSheet('StyledDialog { background-color: #626262; }')
-        outer=QVBoxLayout(self); outer.setContentsMargins(1,1,1,1); outer.setSpacing(0)
-        self.header=TitleBar(self, dialog=True); outer.addWidget(self.header)
-        line=QWidget(); line.setFixedHeight(1); line.setStyleSheet('background-color: #414141;'); outer.addWidget(line)
-        self.body=QWidget(); self.body.setAutoFillBackground(True); self.body.setStyleSheet('QWidget#dialogBody { background-color: #242424; }'); self.body.setObjectName('dialogBody'); outer.addWidget(self.body,1)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(1, 1, 1, 1)
+        outer.setSpacing(0)
+        self.header = TitleBar(self, dialog=True)
+        outer.addWidget(self.header)
+        line = QWidget()
+        line.setFixedHeight(1)
+        line.setStyleSheet('background-color: #414141;')
+        outer.addWidget(line)
+        self.body = QWidget()
+        self.body.setAutoFillBackground(True)
+        self.body.setStyleSheet('QWidget#dialogBody { background-color: #242424; }')
+        self.body.setObjectName('dialogBody')
+        outer.addWidget(self.body, 1)
 
 
-def notice(parent,title,message):
-    dialog=StyledDialog(parent,title)
-    layout=QVBoxLayout(dialog.body); label=QLabel(message); label.setWordWrap(True); layout.addWidget(label)
-    buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok); layout.addWidget(buttons); buttons.accepted.connect(dialog.accept)
+def notice(parent, title, message):
+    dialog = StyledDialog(parent, title)
+    layout = QVBoxLayout(dialog.body)
+    label = QLabel(message)
+    label.setWordWrap(True)
+    layout.addWidget(label)
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
+    layout.addWidget(buttons)
+    buttons.accepted.connect(dialog.accept)
     dialog.exec()
 
 
-
 class AboutDialog(StyledDialog):
-    updated=Signal(object)
-    def __init__(self,parent):
-        super().__init__(parent,'About Simple Folder Gallery')
+    updated = Signal(object)
+
+    def __init__(self, parent):
+        super().__init__(parent, 'About Simple Folder Gallery')
         self.setFixedWidth(450)
-        layout=QVBoxLayout(self.body); layout.setContentsMargins(20,18,20,24); layout.setSpacing(8)
-        logo=QLabel(); logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        icon=application_icon()
-        if not icon.isNull(): logo.setPixmap(icon.pixmap(80,80)); layout.addWidget(logo); layout.addSpacing(20)
-        def label(text,size=14):
-            item=QLabel(text); item.setAlignment(Qt.AlignmentFlag.AlignCenter); item.setWordWrap(True)
-            item.setStyleSheet(f'font-size: {size}px;'); item.setOpenExternalLinks(True); layout.addWidget(item); return item
-        label('Simple Folder Gallery',27)
+        layout = QVBoxLayout(self.body)
+        layout.setContentsMargins(20, 18, 20, 24)
+        layout.setSpacing(8)
+        logo = QLabel()
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon = application_icon()
+        if not icon.isNull():
+            logo.setPixmap(icon.pixmap(80, 80))
+            layout.addWidget(logo)
+            layout.addSpacing(20)
+        def label(text, size=14):
+            item = QLabel(text)
+            item.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            item.setWordWrap(True)
+            item.setStyleSheet(f'font-size: {size}px;')
+            item.setOpenExternalLinks(True)
+            layout.addWidget(item)
+            return item
+        label('Simple Folder Gallery', 27)
         label('By ActuallyLinkhe')
         label(f'<a style="color:#b9afe7" href="https://github.com/{REPO}">github.com/{REPO}</a>')
         layout.addSpacing(5)
-        self.version_label=label('')
+        self.version_label = label('')
         label('Contributors:')
-        self.people=label('')
+        self.people = label('')
         self.updated.connect(self.render)
-        info=load_info(); self.render(info)
-        if info['version']=='source' and info['commit']!='unknown':
+        info = load_info()
+        self.render(info)
+        if info['version'] == 'source' and info['commit'] != 'unknown':
             def worker():
-                result=enrich(info)
-                try: self.updated.emit(result)
-                except RuntimeError: pass
-            threading.Thread(target=worker,daemon=True).start()
-    def render(self,info):
+                result = enrich(info)
+                try:
+                    self.updated.emit(result)
+                except RuntimeError:
+                    pass
+            threading.Thread(target=worker, daemon=True).start()
+
+    def render(self, info):
         commit = info['commit'][:7]
         if info['version'] == 'source' and info.get('modified', False):
             commit += '-modified'
-        self.version_label.setText('version: '+html.escape(info['version'])+' ('+html.escape(commit)+')')
-        names=[]
+        self.version_label.setText('version: ' + html.escape(info['version']) + ' (' + html.escape(commit) + ')')
+        names = []
         for person in info['contributors']:
-            name=html.escape(person['name']).replace(' ','&nbsp;')
-            url=html.escape(person['url'],quote=True)
+            name = html.escape(person['name']).replace(' ', '&nbsp;')
+            url = html.escape(person['url'], quote=True)
             names.append(f'<a style="color:#b9afe7" href="{url}">{name}</a>' if url else name)
-        self.people.setText('<div style="line-height:160%">'+' &nbsp; '.join(names)+'</div>' if names else 'Unavailable')
+        self.people.setText('<div style="line-height:160%">' + ' &nbsp; '.join(names) + '</div>' if names else 'Unavailable')
         self.adjustSize()
 
+
 def application_icon():
-    for name in ('logo.ico','logo.png'):
-        path=ROOT/'assets'/name
-        if path.is_file(): return QIcon(str(path))
+    for name in ('logo.ico', 'logo.png'):
+        path = ROOT / 'assets' / name
+        if path.is_file():
+            return QIcon(str(path))
     return QIcon()
 
+
 def show_about(parent):
-    dialog=AboutDialog(parent); dialog.exec()
+    dialog = AboutDialog(parent)
+    dialog.exec()
+
 
 class BindCapture(StyledDialog):
-    def __init__(self,parent):
-        super().__init__(parent,'Set keybind'); self.value=None
-        layout=QVBoxLayout(self.body); layout.addWidget(QLabel('Press a key or mouse button.\nEsc cancels; Delete clears the binding.'))
+
+    def __init__(self, parent):
+        super().__init__(parent, 'Set keybind')
+        self.value = None
+        layout = QVBoxLayout(self.body)
+        layout.addWidget(QLabel('Press a key or mouse button.\nEsc cancels; Delete clears the binding.'))
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-    def keyPressEvent(self,e):
-        if e.isAutoRepeat(): return
-        if e.key()==Qt.Key.Key_Escape: self.reject(); return
-        if e.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F11): return  # Reserved for fullscreen.
-        if e.key()==Qt.Key.Key_Delete: self.value=''
-        else: self.value=KEY_NAMES.get(e.key(),f'Key:{e.key()}')
+
+    def keyPressEvent(self, e):
+        if e.isAutoRepeat():
+            return
+        if e.key() == Qt.Key.Key_Escape:
+            self.reject()
+            return
+        if e.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F11):
+            return  # Reserved for fullscreen.
+        if e.key() == Qt.Key.Key_Delete:
+            self.value = ''
+        else:
+            self.value = KEY_NAMES.get(e.key(),f'Key:{e.key()}')
         self.accept()
-    def mousePressEvent(self,e):
-        for name,button in BUTTONS.items():
-            if e.button()==button: self.value=name; self.accept(); return
+
+    def mousePressEvent(self, e):
+        for name, button in BUTTONS.items():
+            if e.button() == button:
+                self.value = name
+                self.accept()
+                return
         e.accept()
 
+
 class Window(QMainWindow):
-    scan_finished=Signal(int,object)
+    scan_finished = Signal(int, object)
+
     def __init__(self, launch_image=None):
-        super().__init__(); self.fixed_mode=False; self.setWindowTitle('Simple Folder Gallery'); self.resize(500,500); self.pages=[]; self.parent_path=None; self.index=0; self.generation=0; self.cache=OrderedDict(); self.skipped=set(); self.pending={}; self.pool=QThreadPool(self); self.pool.setMaxThreadCount(2)
-        self.scan_cancel=None
-        self.scan_finished.connect(self.folder_scanned,Qt.ConnectionType.QueuedConnection)
+        super().__init__()
+        self.fixed_mode = False
+        self.setWindowTitle('Simple Folder Gallery')
+        self.resize(500, 500)
+        self.pages = []
+        self.parent_path = None
+        self.index = 0
+        self.generation = 0
+        self.cache = OrderedDict()
+        self.skipped = set()
+        self.pending = {}
+        self.pool = QThreadPool(self)
+        self.pool.setMaxThreadCount(2)
+        self.scan_cancel = None
+        self.scan_finished.connect(self.folder_scanned, Qt.ConnectionType.QueuedConnection)
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
         self.setAcceptDrops(True)
-        self.settings=QSettings('FolderGallery','FolderGallery')
-        self.recent=self.settings.value('recent',[],type=list)[:10]
-        self.last_folder=self.settings.value('last_folder',self.recent[0] if self.recent else '',type=str)
-        self.last_add_recent=self.settings.value('last_add_recent',True,type=bool)
-        self.bindings={k:self.settings.value('keys/'+k,v,type=str) for k,v in DEFAULTS.items()}
-        for k,v in DEFAULTS.items():
-            value=self.bindings[k]
-            if value in {f'Key:{int(key)}' for key in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F11)}: self.bindings[k]=v; continue
-            if value and value not in BUTTONS and value not in MODIFIERS and not re.fullmatch(r'Key:\d+',value): self.bindings[k]=v
-        self.frame=QWidget(); self.frame.setObjectName("windowFrame"); self.setCentralWidget(self.frame)
-        self.frame_layout=QVBoxLayout(self.frame); self.frame_layout.setSpacing(0); self.frame_layout.setContentsMargins(1,1,1,1)
-        root=QWidget(); root.setObjectName("galleryRoot"); root.setAutoFillBackground(True); layout=QVBoxLayout(root); layout.setContentsMargins(8,8,8,8); self.viewer_layout=layout
-        self.gallery=Gallery(); self.gallery.bindings=self.bindings; layout.addWidget(self.gallery,1)
-        self.bottom_bar=QWidget(root); bottom=QHBoxLayout(self.bottom_bar); bottom.setContentsMargins(0,0,0,0); bottom.setSpacing(5); layout.addWidget(self.bottom_bar)
-        self.status=QLabel(''); self.current_count=QLabel(''); self.overall_count=QLabel('')
-        bottom.addWidget(self.status,1); bottom.addWidget(self.current_count); bottom.addWidget(self.overall_count)
-        self.zoom_group=QWidget(); zoom_row=QHBoxLayout(self.zoom_group); zoom_row.setContentsMargins(0,0,0,0); zoom_row.setSpacing(5)
-        zoom_row.addWidget(QLabel('Zoom')); self.slider=QSlider(Qt.Orientation.Horizontal); self.slider.setRange(25,500); self.slider.setValue(100); self.slider.setFixedWidth(120); zoom_row.addWidget(self.slider)
-        self.size=QLabel('100%'); self.size.setFixedWidth(42); zoom_row.addWidget(self.size); bottom.addWidget(self.zoom_group)
-        self.reset=QPushButton('Fit'); self.reset.setStyleSheet('padding: 1px 8px;'); bottom.addWidget(self.reset); self.reset.clicked.connect(self.fit)
-        self.bottom_layout=bottom
-        self.bottom_bar.setFixedHeight(max(self.reset.sizeHint().height(),self.zoom_group.sizeHint().height(),self.status.sizeHint().height()))
-        self.bottom_bar.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Fixed)
-        self.bottom_items=[self.status,self.reset,self.zoom_group,self.overall_count,self.current_count]
-        self.title_bar=TitleBar(self); self.frame_layout.addWidget(self.title_bar)
-        separator=QWidget(self.frame); separator.setFixedHeight(1); separator.setStyleSheet("background-color: #414141;")
-        self.separator=separator; self.frame_layout.addWidget(separator); self.frame_layout.addWidget(root,1)
+        self.settings = QSettings('FolderGallery', 'FolderGallery')
+        self.recent = self.settings.value('recent', [], type=list)[:10]
+        self.last_folder = self.settings.value('last_folder', self.recent[0] if self.recent else '', type=str)
+        self.last_add_recent = self.settings.value('last_add_recent', True, type=bool)
+        self.bindings = {k: self.settings.value('keys/' + k, v, type=str) for k, v in DEFAULTS.items()}
+        for k, v in DEFAULTS.items():
+            value = self.bindings[k]
+            if value in {f'Key:{int(key)}' for key in (
+                Qt.Key.Key_Space,
+                Qt.Key.Key_Return,
+                Qt.Key.Key_Enter,
+                Qt.Key.Key_F11
+            )}:
+                self.bindings[k] = v
+                continue
+            if value and value not in BUTTONS and value not in MODIFIERS and not re.fullmatch(r'Key:\d+', value):
+                self.bindings[k] = v
+        self.frame = QWidget()
+        self.frame.setObjectName("windowFrame")
+        self.setCentralWidget(self.frame)
+        self.frame_layout = QVBoxLayout(self.frame)
+        self.frame_layout.setSpacing(0)
+        self.frame_layout.setContentsMargins(1, 1, 1, 1)
+        root = QWidget()
+        root.setObjectName("galleryRoot")
+        root.setAutoFillBackground(True)
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(8, 8, 8, 8)
+        self.viewer_layout = layout
+        self.gallery = Gallery()
+        self.gallery.bindings = self.bindings
+        layout.addWidget(self.gallery, 1)
+        self.bottom_bar = QWidget(root)
+        bottom = QHBoxLayout(self.bottom_bar)
+        bottom.setContentsMargins(0, 0, 0, 0)
+        bottom.setSpacing(5)
+        layout.addWidget(self.bottom_bar)
+        self.status = QLabel('')
+        self.current_count = QLabel('')
+        self.overall_count = QLabel('')
+        bottom.addWidget(self.status, 1)
+        bottom.addWidget(self.current_count)
+        bottom.addWidget(self.overall_count)
+        self.zoom_group = QWidget()
+        zoom_row = QHBoxLayout(self.zoom_group)
+        zoom_row.setContentsMargins(0, 0, 0, 0)
+        zoom_row.setSpacing(5)
+        zoom_row.addWidget(QLabel('Zoom'))
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(25, 500)
+        self.slider.setValue(100)
+        self.slider.setFixedWidth(120)
+        zoom_row.addWidget(self.slider)
+        self.size = QLabel('100%')
+        self.size.setFixedWidth(42)
+        zoom_row.addWidget(self.size)
+        bottom.addWidget(self.zoom_group)
+        self.reset = QPushButton('Fit')
+        self.reset.setStyleSheet('padding: 1px 8px;')
+        bottom.addWidget(self.reset)
+        self.reset.clicked.connect(self.fit)
+        self.bottom_layout = bottom
+        self.bottom_bar.setFixedHeight(max(
+            self.reset.sizeHint().height(),
+            self.zoom_group.sizeHint().height(),
+            self.status.sizeHint().height()
+        ))
+        self.bottom_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.bottom_items = [
+            self.status,
+            self.reset,
+            self.zoom_group,
+            self.overall_count,
+            self.current_count
+        ]
+        self.title_bar = TitleBar(self)
+        self.frame_layout.addWidget(self.title_bar)
+        separator = QWidget(self.frame)
+        separator.setFixedHeight(1)
+        separator.setStyleSheet("background-color: #414141;")
+        self.separator = separator
+        self.frame_layout.addWidget(separator)
+        self.frame_layout.addWidget(root, 1)
         self.sync_frame()
-        bar=self.title_bar.bar; opened=bar.addMenu('Open')
-        self.open_action=opened.addAction('Open parent folder…',self.open_folder)
-        self.close_action=opened.addAction('Close parent folder',self.close_folder)
-        self.reopen_action=opened.addAction('Reopen last folder',self.reopen_last_folder)
-        for action, sequence in ((self.open_action,'Ctrl+O'),(self.close_action,'Ctrl+W'),(self.reopen_action,'Ctrl+Shift+T')):
+        bar = self.title_bar.bar
+        opened = bar.addMenu('Open')
+        self.open_action = opened.addAction('Open parent folder…', self.open_folder)
+        self.close_action = opened.addAction('Close parent folder', self.close_folder)
+        self.reopen_action = opened.addAction('Reopen last folder', self.reopen_last_folder)
+        for action, sequence in (
+            (self.open_action, 'Ctrl+O'),
+            (self.close_action, 'Ctrl+W'),
+            (self.reopen_action, 'Ctrl+Shift+T')
+        ):
             action.setShortcut(QKeySequence(sequence))
             action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
             action.setAutoRepeat(False)
             self.addAction(action)
-        self.close_action.setEnabled(False); opened.addSeparator(); self.recent_menu=opened.addMenu('Recent folders'); self.recent_actions=[]; self.refresh_recent()
-        view=bar.addMenu('View'); self.folder_menu=view.addAction('Folders…',self.choose_folder); self.folder_menu.setEnabled(False); self.jump_action=view.addAction('Jump to…',self.jump); self.jump_action.setEnabled(False)
+        self.close_action.setEnabled(False)
+        opened.addSeparator()
+        self.recent_menu = opened.addMenu('Recent folders')
+        self.recent_actions = []
+        self.refresh_recent()
+        view = bar.addMenu('View')
+        self.folder_menu = view.addAction('Folders…', self.choose_folder)
+        self.folder_menu.setEnabled(False)
+        self.jump_action = view.addAction('Jump to…', self.jump)
+        self.jump_action.setEnabled(False)
         view.addSeparator()
-        self.fullscreen_action=view.addAction('Toggle fullscreen\tSpacebar/Enter',self.toggle_fullscreen)
-        self.fixed_action=view.addAction('Toggle fixed image',self.toggle_fixed)
-        self.register_menu_shortcut(self.fixed_action,'F11')
-        self.reset_zoom_action=view.addAction('Reset zoom level',self.fit)
+        self.fullscreen_action = view.addAction('Toggle fullscreen\tSpacebar/Enter', self.toggle_fullscreen)
+        self.fixed_action = view.addAction('Toggle fixed image', self.toggle_fixed)
+        self.register_menu_shortcut(self.fixed_action, 'F11')
+        self.reset_zoom_action = view.addAction('Reset zoom level', self.fit)
         self.reset_zoom_action.setShortcut(QKeySequence('Ctrl+R'))
         self.reset_zoom_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
         self.reset_zoom_action.setAutoRepeat(False)
         self.addAction(self.reset_zoom_action)
-        settings=bar.addMenu('Options'); reload=settings.addAction('Reload last opened folder on startup'); reload.setCheckable(True); reload.setChecked(self.settings.value('reload',False,type=bool)); reload.toggled.connect(lambda v:self.settings.setValue('reload',v)); self.keybinds_action=settings.addAction('Keybinds…',self.keybinds)
+        settings = bar.addMenu('Options')
+        reload = settings.addAction('Reload last opened folder on startup')
+        reload.setCheckable(True)
+        reload.setChecked(self.settings.value('reload', False, type=bool))
+        reload.toggled.connect(lambda v: self.settings.setValue('reload', v))
+        self.keybinds_action = settings.addAction('Keybinds…', self.keybinds)
         settings.addSeparator()
-        self.save_copy_action=settings.addAction('Save copy of current page…',self.save_page_copy)
+        self.save_copy_action = settings.addAction('Save copy of current page…', self.save_page_copy)
         self.save_copy_action.setEnabled(False)
-        self.register_menu_shortcut(self.save_copy_action,'Ctrl+S')
-        about=bar.addMenu('About'); self.about_action=about.addAction('About Simple Folder Gallery',lambda:show_about(self))
-        for action, sequence in ((self.folder_menu,'Ctrl+E'),(self.jump_action,'Ctrl+F'),(reload,'F4'),(self.keybinds_action,'F9'),(self.about_action,'F1')):
+        self.register_menu_shortcut(self.save_copy_action, 'Ctrl+S')
+        about = bar.addMenu('About')
+        self.about_action = about.addAction('About Simple Folder Gallery', lambda: show_about(self))
+        for action, sequence in (
+            (self.folder_menu, 'Ctrl+E'),
+            (self.jump_action, 'Ctrl+F'),
+            (reload, 'F4'),
+            (self.keybinds_action, 'F9'),
+            (self.about_action, 'F1')
+        ):
             self.register_menu_shortcut(action, sequence)
         self.slider.valueChanged.connect(self.change_zoom)
         self.gallery.openRequested.connect(self.open_folder)
-        self.gallery.step.connect(lambda d:self.show_page(self.index+d)); self.gallery.zoomStep.connect(lambda d:self.slider.setValue(self.slider.value()+d*10))
-        self.fullscreen_shortcut=QShortcut(QKeySequence(Qt.Key.Key_Space),self)
+        self.gallery.step.connect(lambda d: self.show_page(self.index + d))
+        self.gallery.zoomStep.connect(lambda d: self.slider.setValue(self.slider.value() + d * 10))
+        self.fullscreen_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
         self.fullscreen_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
         self.fullscreen_shortcut.setAutoRepeat(False)
         self.fullscreen_shortcut.activated.connect(self.toggle_fullscreen)
-        self.enter_shortcuts=[]
+        self.enter_shortcuts = []
         for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            shortcut=QShortcut(QKeySequence(key),self)
+            shortcut = QShortcut(QKeySequence(key), self)
             shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
             shortcut.setAutoRepeat(False)
             shortcut.activated.connect(self.toggle_fullscreen)
             self.enter_shortcuts.append(shortcut)
-        self.escape_shortcut=QShortcut(QKeySequence(Qt.Key.Key_Escape),self)
+        self.escape_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
         self.escape_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
         self.escape_shortcut.setAutoRepeat(False)
         self.escape_shortcut.setEnabled(False)
         self.escape_shortcut.activated.connect(self.exit_special_mode)
-        self.viewer_layout.activate(); self.frame_layout.activate()
-        self.base_min_height=self.minimumSizeHint().height()
+        self.viewer_layout.activate()
+        self.frame_layout.activate()
+        self.base_min_height = self.minimumSizeHint().height()
         self.setMinimumHeight(self.base_min_height)
-        self.update_resize_limits(); self.update_bottom_items(); self.title_bar.update_header_items()
-        saved_geometry=self.settings.value("window/geometry")
+        self.update_resize_limits()
+        self.update_bottom_items()
+        self.title_bar.update_header_items()
+        saved_geometry = self.settings.value("window/geometry")
         if saved_geometry is not None:
             self.restoreGeometry(saved_geometry)
         if launch_image:
-            QTimer.singleShot(0,lambda:self.open_image(launch_image))
+            QTimer.singleShot(0, lambda: self.open_image(launch_image))
         elif reload.isChecked() and self.last_folder:
-            QTimer.singleShot(0,lambda:self.load_folder(self.last_folder,startup=True,add_recent=self.last_add_recent))
+            QTimer.singleShot(0, lambda: self.load_folder(self.last_folder, startup=True, add_recent=self.last_add_recent))
+
     def update_bottom_items(self):
-        if not hasattr(self,'bottom_items'): return
-        available=max(0,self.width()-18)
-        visible=list(self.bottom_items)
+        if not hasattr(self, 'bottom_items'):
+            return
+        available = max(0, self.width() - 18)
+        visible = list(self.bottom_items)
         def required():
-            return sum(w.sizeHint().width() for w in visible)+max(0,len(visible)-1)*self.bottom_layout.spacing()
-        while visible and required()>available:
+            return sum(w.sizeHint().width() for w in visible) + max(0, len(visible) - 1) * self.bottom_layout.spacing()
+        while visible and required() > available:
             visible.pop(0)
         for widget in self.bottom_items:
             widget.setVisible(widget in visible)
 
     def update_image_actions(self):
-        if self.fixed_mode: return
-        enabled=not self.gallery.pix.isNull()
-        for action in (self.fullscreen_action,self.fixed_action,self.reset_zoom_action):
+        if self.fixed_mode:
+            return
+        enabled = not self.gallery.pix.isNull()
+        for action in (self.fullscreen_action, self.fixed_action, self.reset_zoom_action):
             action.setEnabled(enabled)
-        for shortcut in (self.fullscreen_shortcut,*self.enter_shortcuts):
+        for shortcut in (self.fullscreen_shortcut, *self.enter_shortcuts):
             shortcut.setEnabled(enabled or self.isFullScreen())
 
     def update_resize_limits(self):
-        if not hasattr(self,'base_min_height'): return
-        if self.fixed_mode: return
+        if not hasattr(self, 'base_min_height'):
+            return
+        if self.fixed_mode:
+            return
         self.update_image_actions()
         if self.gallery.fullscreen:
-            self.setMinimumWidth(0); return
+            self.setMinimumWidth(0)
+            return
         # At the minimum window height the image viewport has its original
         # 100-pixel minimum height. Fit zoom is independent of current zoom.
-        width=self.gallery.minimumWidth()
-        pix=self.gallery.pix
+        width = self.gallery.minimumWidth()
+        pix = self.gallery.pix
         if not pix.isNull():
-            width=max(width,math.ceil(self.gallery.minimumHeight()*pix.width()/pix.height()))
-        width+=18  # normal frame and viewer margins
-        screen=self.screen()
-        if screen: width=min(width,screen.availableGeometry().width())
-        self.setMinimumWidth(max(self.title_bar.controls_width()+2,width))
+            width = max(width, math.ceil(self.gallery.minimumHeight() * pix.width() / pix.height()))
+        width += 18  # normal frame and viewer margins
+        screen = self.screen()
+        if screen:
+            width = min(width, screen.availableGeometry().width())
+        self.setMinimumWidth(max(self.title_bar.controls_width() + 2, width))
 
-    def resizeEvent(self,event):
+    def resizeEvent(self, event):
         super().resizeEvent(event)
-        if not self.fixed_mode: self.update_bottom_items()
+        if not self.fixed_mode:
+            self.update_bottom_items()
 
     def clear_status(self):
-        self.status.clear(); self.current_count.clear(); self.overall_count.clear()
+        self.status.clear()
+        self.current_count.clear()
+        self.overall_count.clear()
         self.update_bottom_items()
 
     def exit_special_mode(self):
-        if self.fixed_mode: self.toggle_fixed()
-        elif self.isFullScreen(): self.toggle_fullscreen()
+        if self.fixed_mode:
+            self.toggle_fixed()
+        elif self.isFullScreen():
+            self.toggle_fullscreen()
 
     def maximize_fixed_image(self):
-        if not self.fixed_mode: return
-        available=self.screen().geometry()
-        h=max(self.base_min_height,min(available.height(),int(available.width()/self.fixed_ratio)))
-        w=max(1,round(h*self.fixed_ratio))
-        self.setGeometry(available.x()+(available.width()-w)//2,
-                         available.y()+(available.height()-h)//2,w,h)
+        if not self.fixed_mode:
+            return
+        available = self.screen().geometry()
+        h = max(self.base_min_height, min(available.height(), int(available.width() / self.fixed_ratio)))
+        w = max(1, round(h * self.fixed_ratio))
+        self.setGeometry(available.x() + (available.width() - w) // 2,
+                         available.y() + (available.height() - h) // 2, w, h)
         self.gallery.update()
 
     def toggle_fixed(self):
         if self.fixed_mode:
-            self.fixed_mode=False; self.gallery.fixed=False
+            self.fixed_mode = False
+            self.gallery.fixed = False
             self.update_fixed_stacking(False)
-            if sys.platform=='win32': self.enable_native_resize()
-            self.gallery.drag=None; self.gallery.fixed_resize=None; self.gallery.unsetCursor()
-            self.setMinimumSize(0,0); self.gallery.setMinimumSize(100,100)
-            self.gallery.offset=self.fixed_offset
+            if sys.platform == 'win32':
+                self.enable_native_resize()
+            self.gallery.drag = None
+            self.gallery.fixed_resize = None
+            self.gallery.unsetCursor()
+            self.setMinimumSize(0, 0)
+            self.gallery.setMinimumSize(100, 100)
+            self.gallery.offset = self.fixed_offset
             self.setAcceptDrops(True)
-            for action, enabled in self.fixed_actions: action.setEnabled(enabled)
-            for shortcut, enabled in self.fixed_shortcuts: shortcut.setEnabled(enabled)
+            for action, enabled in self.fixed_actions:
+                action.setEnabled(enabled)
+            for shortcut, enabled in self.fixed_shortcuts:
+                shortcut.setEnabled(enabled)
             self.setMinimumHeight(self.base_min_height)
-            self.viewer_layout.setContentsMargins(*( (0,0,0,0) if self.fixed_was_fullscreen else (8,8,8,8)))
-            for widget in (self.title_bar,self.separator,self.bottom_bar): widget.setVisible(not self.fixed_was_fullscreen)
+            self.viewer_layout.setContentsMargins(*((0, 0, 0, 0) if self.fixed_was_fullscreen else (8, 8, 8, 8)))
+            for widget in (self.title_bar, self.separator, self.bottom_bar):
+                widget.setVisible(not self.fixed_was_fullscreen)
             self.update_resize_limits()
-            if self.fixed_was_fullscreen: self.showFullScreen()
-            elif self.fixed_was_maximized: self.showMaximized()
-            else: self.showNormal(); self.setGeometry(self.fixed_geometry)
-            self.sync_frame(); self.update_image_actions(); self.update_bottom_items(); self.gallery.clamp(); self.gallery.setFocus(); self.gallery.update()
+            if self.fixed_was_fullscreen:
+                self.showFullScreen()
+            elif self.fixed_was_maximized:
+                self.showMaximized()
+            else:
+                self.showNormal()
+                self.setGeometry(self.fixed_geometry)
+            self.sync_frame()
+            self.update_image_actions()
+            self.update_bottom_items()
+            self.gallery.clamp()
+            self.gallery.setFocus()
+            self.gallery.update()
             return
-        if self.gallery.pix.isNull(): return
-        self.fixed_geometry=self.geometry(); self.fixed_was_fullscreen=self.isFullScreen(); self.fixed_was_maximized=self.isMaximized()
-        self.fixed_offset=QPointF(self.gallery.offset)
-        self.fixed_ratio=self.gallery.pix.width()/self.gallery.pix.height()
-        self.fixed_actions=[(a,a.isEnabled()) for a in self.actions() if a is not self.fixed_action]
-        self.fixed_shortcuts=[(a,a.isEnabled()) for a in [self.fullscreen_shortcut,*self.enter_shortcuts,self.escape_shortcut]]
-        for a,_ in self.fixed_actions: a.setEnabled(False)
-        for a,_ in self.fixed_shortcuts: a.setEnabled(False)
+        if self.gallery.pix.isNull():
+            return
+        self.fixed_geometry = self.geometry()
+        self.fixed_was_fullscreen = self.isFullScreen()
+        self.fixed_was_maximized = self.isMaximized()
+        self.fixed_offset = QPointF(self.gallery.offset)
+        self.fixed_ratio = self.gallery.pix.width() / self.gallery.pix.height()
+        self.fixed_actions = [(a, a.isEnabled()) for a in self.actions() if a is not self.fixed_action]
+        self.fixed_shortcuts = [(a, a.isEnabled()) for a in [
+            self.fullscreen_shortcut,
+            *self.enter_shortcuts,
+            self.escape_shortcut
+        ]]
+        for a, _ in self.fixed_actions:
+            a.setEnabled(False)
+        for a, _ in self.fixed_shortcuts:
+            a.setEnabled(False)
         self.escape_shortcut.setEnabled(True)
-        self.fixed_mode=True; self.gallery.fixed=True; self.gallery.offset=QPointF(); self.gallery.drag=None; self.gallery.held.clear(); self.gallery.unsetCursor()
+        self.fixed_mode = True
+        self.gallery.fixed = True
+        self.gallery.offset = QPointF()
+        self.gallery.drag = None
+        self.gallery.held.clear()
+        self.gallery.unsetCursor()
         self.setAcceptDrops(False)
-        for widget in (self.title_bar,self.separator,self.bottom_bar): widget.hide()
-        self.viewer_layout.setContentsMargins(0,0,0,0); self.gallery.setMinimumSize(1,1)
-        self.showNormal(); self.sync_frame()
-        if sys.platform=='win32': self.enable_native_resize()
+        for widget in (self.title_bar, self.separator, self.bottom_bar):
+            widget.hide()
+        self.viewer_layout.setContentsMargins(0, 0, 0, 0)
+        self.gallery.setMinimumSize(1, 1)
+        self.showNormal()
+        self.sync_frame()
+        if sys.platform == 'win32':
+            self.enable_native_resize()
         self.update_fixed_stacking(self.isActiveWindow())
-        self.setMinimumSize(max(1,round(self.base_min_height*self.fixed_ratio)),self.base_min_height)
+        self.setMinimumSize(max(1, round(self.base_min_height * self.fixed_ratio)), self.base_min_height)
         self.maximize_fixed_image()
-        self.gallery.setFocus(); self.gallery.update()
+        self.gallery.setFocus()
+        self.gallery.update()
 
     def toggle_fullscreen(self):
-        if self.fixed_mode: return
+        if self.fixed_mode:
+            return
         if not self.isFullScreen():
-            if self.gallery.pix.isNull(): return
-            self.was_maximized=self.isMaximized()
-            self.previous_geometry=self.normalGeometry() if self.was_maximized else self.geometry()
-            self.gallery.fullscreen=True
+            if self.gallery.pix.isNull():
+                return
+            self.was_maximized = self.isMaximized()
+            self.previous_geometry = self.normalGeometry() if self.was_maximized else self.geometry()
+            self.gallery.fullscreen = True
             self.escape_shortcut.setEnabled(True)
-            self.title_bar.hide(); self.separator.hide(); self.bottom_bar.hide()
-            self.viewer_layout.setContentsMargins(0,0,0,0)
+            self.title_bar.hide()
+            self.separator.hide()
+            self.bottom_bar.hide()
+            self.viewer_layout.setContentsMargins(0, 0, 0, 0)
             self.update_resize_limits()
             self.showFullScreen()
         else:
-            self.gallery.fullscreen=False
+            self.gallery.fullscreen = False
             self.escape_shortcut.setEnabled(False)
-            self.viewer_layout.setContentsMargins(8,8,8,8)
-            self.title_bar.show(); self.separator.show(); self.bottom_bar.show()
+            self.viewer_layout.setContentsMargins(8, 8, 8, 8)
+            self.title_bar.show()
+            self.separator.show()
+            self.bottom_bar.show()
             self.update_resize_limits()
             if self.was_maximized:
                 self.showMaximized()
             else:
-                self.showNormal(); self.setGeometry(self.previous_geometry)
+                self.showNormal()
+                self.setGeometry(self.previous_geometry)
         self.update_image_actions()
         if sys.platform == 'win32' and not self.isFullScreen():
             self.enable_native_resize()
         self.sync_frame()
-        self.gallery.setFocus(); self.gallery.invalidate()
+        self.gallery.setFocus()
+        self.gallery.invalidate()
 
     def sync_frame(self):
-        inset=0 if self.fixed_mode or self.isMaximized() or self.isFullScreen() else 1
-        self.frame_layout.setContentsMargins(inset,inset,inset,inset)
-        color='#626262' if self.isActiveWindow() else '#3c3c3c'
-        self.frame.setStyleSheet('QWidget#windowFrame { background-color: '+color+'; }')
+        inset = 0 if self.fixed_mode or self.isMaximized() or self.isFullScreen() else 1
+        self.frame_layout.setContentsMargins(inset, inset, inset, inset)
+        color = '#626262' if self.isActiveWindow() else '#3c3c3c'
+        self.frame.setStyleSheet('QWidget#windowFrame { background-color: ' + color + '; }')
 
     def update_fixed_stacking(self, active):
-        if sys.platform != 'win32': return
+        if sys.platform != 'win32':
+            return
         import ctypes
         from ctypes import wintypes
-        fn=ctypes.windll.user32.SetWindowPos
-        fn.argtypes=[wintypes.HWND,wintypes.HWND,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,wintypes.UINT]
-        fn.restype=wintypes.BOOL
-        fn(int(self.winId()), -1 if active else -2, 0,0,0,0,0x0013)
+        fn = ctypes.windll.user32.SetWindowPos
+        fn.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT
+        ]
+        fn.restype = wintypes.BOOL
+        fn(int(self.winId()), -1 if active else -2, 0, 0, 0, 0, 0x0013)
 
     def changeEvent(self, event):
         super().changeEvent(event)
-        if self.fixed_mode and event.type()==QEvent.Type.ActivationChange:
+        if self.fixed_mode and event.type() == QEvent.Type.ActivationChange:
             self.update_fixed_stacking(self.isActiveWindow())
         if hasattr(self, 'title_bar'):
             self.title_bar.sync_state()
@@ -728,7 +1140,7 @@ class Window(QMainWindow):
             self.toggle_fullscreen()
         if self.isMinimized():
             self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
-        self.settings.setValue('window/geometry',self.saveGeometry())
+        self.settings.setValue('window/geometry', self.saveGeometry())
         self.settings.sync()
         super().closeEvent(event)
 
@@ -782,8 +1194,8 @@ class Window(QMainWindow):
                 info.ptMaxTrackSize.x = max(1, round(max_h * self.fixed_ratio))
                 info.ptMaxTrackSize.y = max_h
                 return True, 0
-            if self.fixed_mode and msg.message == 0x0112 and (int(msg.wParam)&0xfff0) not in (0xf000,0xf010):
-                return True,0
+            if self.fixed_mode and msg.message == 0x0112 and (int(msg.wParam) & 0xfff0) not in (0xf000, 0xf010):
+                return True, 0
             if msg.message == 0x0083 and not self.isMaximized() and not self.isFullScreen():
                 # The entire normal window remains client area, including
                 # the existing custom one-pixel border.
@@ -799,15 +1211,20 @@ class Window(QMainWindow):
                     left, right = x < rect.left + border, x >= rect.right - border
                     top, bottom = y < rect.top + border, y >= rect.bottom - border
                     hit = (13 if left else 14 if right else 12) if top else (16 if left else 17 if right else 15) if bottom else 10 if left else 11 if right else 0
-                    if hit: return True, hit
+                    if hit:
+                        return True, hit
         return super().nativeEvent(event_type, message)
 
     def fit(self):
-        if self.fixed_mode: return
-        self.slider.setValue(100); self.gallery.offset=QPointF(); self.gallery.update()
+        if self.fixed_mode:
+            return
+        self.slider.setValue(100)
+        self.gallery.offset = QPointF()
+        self.gallery.update()
+
     def reopen_last_folder(self):
         if self.last_folder:
-            self.load_folder(self.last_folder,add_recent=self.last_add_recent)
+            self.load_folder(self.last_folder, add_recent=self.last_add_recent)
 
     def register_menu_shortcut(self, action, sequence):
         action.setShortcut(QKeySequence(sequence))
@@ -822,228 +1239,387 @@ class Window(QMainWindow):
         self.recent_actions.clear()
         self.recent_menu.clear()
         for index, path in enumerate(self.recent):
-            action=self.recent_menu.addAction(path.replace('&','&&'),lambda checked=False,p=path:self.load_folder(p))
-            self.register_menu_shortcut(action, f'Ctrl+{(index+1)%10}')
+            action = self.recent_menu.addAction(
+                path.replace('&', '&&'),
+                lambda checked=False,
+                p=path: self.load_folder(p)
+            )
+            self.register_menu_shortcut(action, f'Ctrl+{(index + 1) % 10}')
             self.recent_actions.append(action)
         if self.recent:
             self.recent_menu.addSeparator()
-        clear_action=self.recent_menu.addAction('Clear recent folders',self.clear_recent)
+        clear_action = self.recent_menu.addAction('Clear recent folders', self.clear_recent)
         clear_action.setEnabled(bool(self.recent))
         self.recent_menu.setEnabled(True)
 
     def clear_recent(self):
-        self.recent=[]
-        self.last_folder=''; self.last_add_recent=True
-        self.settings.setValue('last_folder',''); self.settings.setValue('last_add_recent',True)
-        self.settings.setValue('recent',self.recent)
+        self.recent = []
+        self.last_folder = ''
+        self.last_add_recent = True
+        self.settings.setValue('last_folder', '')
+        self.settings.setValue('last_add_recent', True)
+        self.settings.setValue('recent', self.recent)
         self.settings.sync()
         self.refresh_recent()
+
     def jump(self):
-        if not self.pages: return
-        dialog=StyledDialog(self,'Jump to'); form=QFormLayout(dialog.body)
-        scope=QComboBox(); scope.addItems(['Current subfolder','Overall folder']); form.addRow('Scope',scope)
-        page=QSpinBox(); form.addRow('Page',page)
-        _,_,local,total=self.pages[self.index]; start=self.index-local+1
+        if not self.pages:
+            return
+        dialog = StyledDialog(self, 'Jump to')
+        form = QFormLayout(dialog.body)
+        scope = QComboBox()
+        scope.addItems(['Current subfolder', 'Overall folder'])
+        form.addRow('Scope', scope)
+        page = QSpinBox()
+        form.addRow('Page', page)
+        _, _, local, total = self.pages[self.index]
+        start = self.index - local + 1
         def update_scope(i):
-            page.setRange(1,total if i==0 else len(self.pages)); page.setValue(local if i==0 else self.index+1)
-        scope.currentIndexChanged.connect(update_scope); update_scope(0)
-        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel); form.addRow(buttons); buttons.accepted.connect(dialog.accept); buttons.rejected.connect(dialog.reject)
-        if dialog.exec(): self.show_page((start if scope.currentIndex()==0 else 0)+page.value()-1)
+            page.setRange(1, total if i == 0 else len(self.pages))
+            page.setValue(local if i == 0 else self.index + 1)
+        scope.currentIndexChanged.connect(update_scope)
+        update_scope(0)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        form.addRow(buttons)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        if dialog.exec():
+            self.show_page((start if scope.currentIndex() == 0 else 0) + page.value() - 1)
+
     def choose_folder(self):
-        if not self.pages: return
-        dialog=StyledDialog(self,'Folders'); dialog.resize(460,420)
-        layout=QVBoxLayout(dialog.body); listing=QListWidget(); listing.setTextElideMode(Qt.TextElideMode.ElideRight)
+        if not self.pages:
+            return
+        dialog = StyledDialog(self, 'Folders')
+        dialog.resize(460, 420)
+        layout = QVBoxLayout(dialog.body)
+        listing = QListWidget()
+        listing.setTextElideMode(Qt.TextElideMode.ElideRight)
         listing.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        listing.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel); layout.addWidget(listing)
-        for name,index in self.folder_entries:
-            item=QListWidgetItem(name); item.setToolTip(name); item.setData(Qt.ItemDataRole.UserRole,index); listing.addItem(item)
-        listing.setCurrentRow(self.pages[self.index][1]); listing.scrollToItem(listing.currentItem())
-        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel); layout.addWidget(buttons)
-        buttons.accepted.connect(dialog.accept); buttons.rejected.connect(dialog.reject); listing.itemDoubleClicked.connect(lambda _:dialog.accept())
-        if dialog.exec() and listing.currentItem(): self.show_page(listing.currentItem().data(Qt.ItemDataRole.UserRole)); self.gallery.setFocus()
+        listing.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        layout.addWidget(listing)
+        for name, index in self.folder_entries:
+            item = QListWidgetItem(name)
+            item.setToolTip(name)
+            item.setData(Qt.ItemDataRole.UserRole, index)
+            listing.addItem(item)
+        listing.setCurrentRow(self.pages[self.index][1])
+        listing.scrollToItem(listing.currentItem())
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        layout.addWidget(buttons)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        listing.itemDoubleClicked.connect(lambda _: dialog.accept())
+        if dialog.exec() and listing.currentItem():
+            self.show_page(listing.currentItem().data(Qt.ItemDataRole.UserRole))
+            self.gallery.setFocus()
+
     def keybinds(self):
-        dialog=StyledDialog(self,'Keybinds'); form=QFormLayout(dialog.body); fields={}; values=self.bindings.copy()
+        dialog = StyledDialog(self, 'Keybinds')
+        form = QFormLayout(dialog.body)
+        fields = {}
+        values = self.bindings.copy()
         def refresh():
-            for k,f in fields.items(): f.setText(binding_name(values[k]))
+            for k, f in fields.items():
+                f.setText(binding_name(values[k]))
         def capture(k):
-            prompt=BindCapture(dialog)
-            if prompt.exec(): values[k]=prompt.value; refresh()
-        for k,label in [('zoom','Zoom modifier'),('pan','Panning'),('vertical','Vertical panning modifier'),('horizontal','Horizontal panning modifier')]:
-            field=QPushButton(); field.setMinimumWidth(150); field.clicked.connect(lambda checked=False,k=k:capture(k)); form.addRow(label,field); fields[k]=field
+            prompt = BindCapture(dialog)
+            if prompt.exec():
+                values[k] = prompt.value
+                refresh()
+        for k, label in [
+            ('zoom', 'Zoom modifier'),
+            ('pan', 'Panning'),
+            ('vertical', 'Vertical panning modifier'),
+            ('horizontal', 'Horizontal panning modifier')
+        ]:
+            field = QPushButton()
+            field.setMinimumWidth(150)
+            field.clicked.connect(lambda checked=False, k=k: capture(k))
+            form.addRow(label, field)
+            fields[k] = field
         refresh()
-        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel|QDialogButtonBox.StandardButton.RestoreDefaults); form.addRow(buttons)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.RestoreDefaults)
+        form.addRow(buttons)
         def save():
-            assigned=[v for v in values.values() if v]
-            if len(set(assigned))!=len(assigned):
-                notice(dialog,'Keybinds','Choose distinct keys for each action.'); return
-            self.bindings=values.copy(); self.gallery.bindings=self.bindings; self.gallery.wheel=0; self.gallery.mode=None; self.gallery.held.clear()
-            for k,v in values.items(): self.settings.setValue('keys/'+k,v)
+            assigned = [v for v in values.values() if v]
+            if len(set(assigned)) != len(assigned):
+                notice(dialog, 'Keybinds', 'Choose distinct keys for each action.')
+                return
+            self.bindings = values.copy()
+            self.gallery.bindings = self.bindings
+            self.gallery.wheel = 0
+            self.gallery.mode = None
+            self.gallery.held.clear()
+            for k, v in values.items():
+                self.settings.setValue('keys/' + k, v)
             dialog.accept()
-        def restore(): values.update(DEFAULTS); refresh()
-        buttons.accepted.connect(save); buttons.rejected.connect(dialog.reject); buttons.button(QDialogButtonBox.StandardButton.RestoreDefaults).clicked.connect(restore); dialog.exec(); self.gallery.setFocus()
-    def change_zoom(self,v):
-        self.size.setText(f'{v}%'); self.gallery.set_zoom(v)
-    def show_page(self,i):
-        if self.fixed_mode: return
-        if not 0<=i<len(self.pages): return
+        def restore():
+            values.update(DEFAULTS)
+            refresh()
+        buttons.accepted.connect(save)
+        buttons.rejected.connect(dialog.reject)
+        buttons.button(QDialogButtonBox.StandardButton.RestoreDefaults).clicked.connect(restore)
+        dialog.exec()
+        self.gallery.setFocus()
+
+    def change_zoom(self, v):
+        self.size.setText(f'{v}%')
+        self.gallery.set_zoom(v)
+
+    def show_page(self, i):
+        if self.fixed_mode:
+            return
+        if not 0 <= i < len(self.pages):
+            return
         self.fit()
-        self.gallery.drag=None; self.gallery.unsetCursor()
-        self.index=i; self.skipped.clear(); path,group,local,total=self.pages[i]
-        self.status.setText(path.name); self.current_count.setText(f'Page {local}/{total}'); self.overall_count.setText(f'Overall {i+1}/{len(self.pages)}')
+        self.gallery.drag = None
+        self.gallery.unsetCursor()
+        self.index = i
+        self.skipped.clear()
+        path, group, local, total = self.pages[i]
+        self.status.setText(path.name)
+        self.current_count.setText(f'Page {local}/{total}')
+        self.overall_count.setText(f'Overall {i + 1}/{len(self.pages)}')
         self.update_bottom_items()
         if i in self.cache:
-            self.gallery.load(path,self.cache[i]); self.cache.move_to_end(i)
+            self.gallery.load(path, self.cache[i])
+            self.cache.move_to_end(i)
         else:
-            self.gallery.pix=QPixmap(); self.gallery.error='Loading…'; self.gallery.invalidate()
+            self.gallery.pix = QPixmap()
+            self.gallery.error = 'Loading…'
+            self.gallery.invalidate()
         self.update_resize_limits()
         self.schedule()
+
     def schedule(self):
-        wanted=[i for i in (self.index,self.index+1,self.index-1,self.index+2,self.index-2) if 0<=i<len(self.pages)]
+        wanted = [i for i in (
+            self.index,
+            self.index + 1,
+            self.index - 1,
+            self.index + 2,
+            self.index - 2
+        ) if 0 <= i < len(self.pages)]
         for i in list(self.cache):
-            if i not in wanted: del self.cache[i]
+            if i not in wanted:
+                del self.cache[i]
         # Keep at most two active jobs, prioritizing the requested page.
         for i in wanted:
-            if len(self.pending)>=2: break
-            key=(self.generation,i)
-            if i in self.cache or i in self.skipped or key in self.pending: continue
-            job=Decode(self.generation,i,self.pages[i][0]); job.signals.done.connect(self.decoded,Qt.ConnectionType.QueuedConnection)
-            self.pending[key]=job; self.pool.start(job)
-    @Slot(int,int,QImage)
-    def decoded(self,generation,i,image):
-        self.pending.pop((generation,i),None)
-        if generation==self.generation and abs(i-self.index)<=2:
-            self.cache[i]=image
-            if i==self.index:
-                self.gallery.load(self.pages[i][0],image); self.update_resize_limits()
+            if len(self.pending) >= 2:
+                break
+            key = (self.generation, i)
+            if i in self.cache or i in self.skipped or key in self.pending:
+                continue
+            job = Decode(self.generation, i, self.pages[i][0])
+            job.signals.done.connect(self.decoded, Qt.ConnectionType.QueuedConnection)
+            self.pending[key] = job
+            self.pool.start(job)
+
+    @Slot(int, int, QImage)
+    def decoded(self, generation, i, image):
+        self.pending.pop((generation, i), None)
+        if generation == self.generation and abs(i - self.index) <= 2:
+            self.cache[i] = image
+            if i == self.index:
+                self.gallery.load(self.pages[i][0], image)
+                self.update_resize_limits()
             # Bound decoded image cache to 256 MiB, retaining current page.
-            while sum(im.sizeInBytes() for im in self.cache.values())>256*1024*1024 and len(self.cache)>1:
-                victim=max((k for k in self.cache if k!=self.index),key=lambda k:abs(k-self.index))
+            while sum(im.sizeInBytes() for im in self.cache.values()) > 256 * 1024 * 1024 and len(self.cache) > 1:
+                victim = max((k for k in self.cache if k != self.index), key=lambda k: abs(k - self.index))
                 del self.cache[victim]
                 self.skipped.add(victim)
         self.schedule()
+
     def cancel_scan(self):
+        # Cancellation is cooperative; the worker checks this event while scanning.
         if self.scan_cancel is not None:
-            self.scan_cancel.set(); self.scan_cancel=None
+            self.scan_cancel.set()
+            self.scan_cancel = None
 
     def close_folder(self):
         self.cancel_scan()
-        self.generation+=1
-        self.parent_path=None; self.pages=[]; self.folder_entries=[]; self.index=0
-        self.cache.clear(); self.skipped.clear()
-        self.gallery.has_pages=False; self.gallery.has_parent=False
-        self.gallery.pix=QPixmap(); self.gallery.error=EMPTY_TEXT
-        self.gallery.offset=QPointF(); self.gallery.drag=None; self.gallery.wheel=0; self.gallery.mode=None
-        self.gallery.unsetCursor(); self.slider.setValue(100); self.gallery.invalidate()
-        self.clear_status(); self.update_resize_limits(); self.close_action.setEnabled(False)
-        self.folder_menu.setEnabled(False); self.jump_action.setEnabled(False); self.save_copy_action.setEnabled(False)
+        self.generation += 1
+        self.parent_path = None
+        self.pages = []
+        self.folder_entries = []
+        self.index = 0
+        self.cache.clear()
+        self.skipped.clear()
+        self.gallery.has_pages = False
+        self.gallery.has_parent = False
+        self.gallery.pix = QPixmap()
+        self.gallery.error = EMPTY_TEXT
+        self.gallery.offset = QPointF()
+        self.gallery.drag = None
+        self.gallery.wheel = 0
+        self.gallery.mode = None
+        self.gallery.unsetCursor()
+        self.slider.setValue(100)
+        self.gallery.invalidate()
+        self.clear_status()
+        self.update_resize_limits()
+        self.close_action.setEnabled(False)
+        self.folder_menu.setEnabled(False)
+        self.jump_action.setEnabled(False)
+        self.save_copy_action.setEnabled(False)
         self.gallery.setFocus()
 
     def save_page_copy(self):
-        if not 0<=self.index<len(self.pages): return
-        source=self.pages[self.index][0]
-        destination,_=QFileDialog.getSaveFileName(self,'Save copy of current page',str(source),f'Original image (*{source.suffix});;All files (*)')
-        if not destination: return
+        if not 0 <= self.index < len(self.pages):
+            return
+        source = self.pages[self.index][0]
+        destination, _ = QFileDialog.getSaveFileName(
+            self,
+            'Save copy of current page',
+            str(source),
+            f'Original image (*{source.suffix});;All files (*)'
+        )
+        if not destination:
+            return
         try:
-            if Path(destination).exists() and os.path.samefile(source,destination):
-                notice(self,'Save copy of current page','Choose a different filename or folder from the original.'); return
-            shutil.copyfile(source,destination)
+            if Path(destination).exists() and os.path.samefile(source, destination):
+                notice(
+                    self,
+                    'Save copy of current page',
+                    'Choose a different filename or folder from the original.'
+                )
+                return
+            shutil.copyfile(source, destination)
         except OSError as exc:
-            notice(self,'Save copy of current page',f'Could not save the copy: {exc}')
+            notice(self, 'Save copy of current page',f'Could not save the copy: {exc}')
         finally:
             self.gallery.setFocus()
 
     def open_folder(self):
-        path=QFileDialog.getExistingDirectory(self,'Select parent folder')
-        if path: self.load_folder(path)
-    def dropped_image(self,event):
-        mime=event.mimeData()
-        if not mime.hasUrls(): return None
+        path = QFileDialog.getExistingDirectory(self, 'Select parent folder')
+        if path:
+            self.load_folder(path)
+
+    def dropped_image(self, event):
+        mime = event.mimeData()
+        if not mime.hasUrls():
+            return None
         for url in mime.urls():
-            if not url.isLocalFile(): continue
-            path=url.toLocalFile()
-            if Path(path).is_file() and QImageReader(path).canRead(): return path
+            if not url.isLocalFile():
+                continue
+            path = url.toLocalFile()
+            if Path(path).is_file() and QImageReader(path).canRead():
+                return path
         return None
 
-    def dragEnterEvent(self,event):
+    def dragEnterEvent(self, event):
         if self.dropped_image(event):
-            event.setDropAction(Qt.DropAction.CopyAction); event.accept()
-        else: event.ignore()
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
 
-    def dropEvent(self,event):
-        path=self.dropped_image(event)
+    def dropEvent(self, event):
+        path = self.dropped_image(event)
         if path:
-            event.setDropAction(Qt.DropAction.CopyAction); event.accept()
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
             self.open_image(path)
-        else: event.ignore()
+        else:
+            event.ignore()
 
-    def open_image(self,path):
-        image=Path(os.path.abspath(path))
+    def open_image(self, path):
+        image = Path(os.path.abspath(path))
         if not image.is_file() or not QImageReader(str(image)).canRead():
-            notice(self,'Open image','The selected file is not a readable image.'); return
-        self.load_folder(str(image.parent),add_recent=False,initial_image=image)
-
-    def load_folder(self,path,startup=False,add_recent=True,initial_image=None):
-        if not Path(path).is_dir():
-            if not startup: notice(self,'Open parent folder','Folder is no longer available.')
+            notice(self, 'Open image', 'The selected file is not a readable image.')
             return
-        path=os.path.abspath(path)
-        self.last_folder=path; self.last_add_recent=add_recent
-        self.settings.setValue('last_folder',path); self.settings.setValue('last_add_recent',add_recent)
+        self.load_folder(str(image.parent), add_recent=False, initial_image=image)
+
+    def load_folder(self, path, startup=False, add_recent=True, initial_image=None):
+        if not Path(path).is_dir():
+            if not startup:
+                notice(self, 'Open parent folder', 'Folder is no longer available.')
+            return
+        path = os.path.abspath(path)
+        self.last_folder = path
+        self.last_add_recent = add_recent
+        self.settings.setValue('last_folder', path)
+        self.settings.setValue('last_add_recent', add_recent)
         if add_recent:
-            self.recent=[path]+[p for p in self.recent if os.path.normcase(p)!=os.path.normcase(path)]; self.recent=self.recent[:10]; self.settings.setValue('recent',self.recent)
-        self.settings.sync(); self.refresh_recent()
+            self.recent = [path] + [p for p in self.recent if os.path.normcase(p) != os.path.normcase(path)]
+            self.recent = self.recent[:10]
+            self.settings.setValue('recent', self.recent)
+        self.settings.sync()
+        self.refresh_recent()
         self.close_folder()
-        self.parent_path=path; self.gallery.has_parent=True; self.close_action.setEnabled(True)
-        self.gallery.error='Scanning…'; self.gallery.invalidate()
-        self.status.setText('Scanning…'); self.update_bottom_items()
-        generation=self.generation
-        cancelled=threading.Event(); self.scan_cancel=cancelled
-        formats={bytes(x).decode().lower() for x in QImageReader.supportedImageFormats()}
+        self.parent_path = path
+        self.gallery.has_parent = True
+        self.close_action.setEnabled(True)
+        self.gallery.error = 'Scanning…'
+        self.gallery.invalidate()
+        self.status.setText('Scanning…')
+        self.update_bottom_items()
+        generation = self.generation
+        cancelled = threading.Event()
+        self.scan_cancel = cancelled
+        formats = {bytes(x).decode().lower() for x in QImageReader.supportedImageFormats()}
         def worker():
             try:
-                result=scan_folder(Path(path),formats,initial_image,cancelled)
+                result = scan_folder(Path(path), formats, initial_image, cancelled)
             except Exception as exc:
-                result=str(exc)
+                result = str(exc)
             if not cancelled.is_set():
-                try: self.scan_finished.emit(generation,result)
-                except RuntimeError: pass
-        threading.Thread(target=worker,daemon=True).start()
+                try:
+                    self.scan_finished.emit(generation, result)
+                except RuntimeError:
+                    pass
+        threading.Thread(target=worker, daemon=True).start()
 
-    @Slot(int,object)
-    def folder_scanned(self,generation,result):
-        if generation!=self.generation or self.scan_cancel is None or self.scan_cancel.is_set(): return
-        self.scan_cancel=None
-        if isinstance(result,str):
-            self.gallery.error='Unable to scan folder.'; self.gallery.invalidate(); self.clear_status()
-            notice(self,'Open parent folder',result); return
-        if result is None: return
-        self.pages,self.folder_entries,index=result
-        self.gallery.has_pages=bool(self.pages)
-        self.folder_menu.setEnabled(bool(self.pages)); self.jump_action.setEnabled(bool(self.pages)); self.save_copy_action.setEnabled(bool(self.pages)); self.slider.setValue(100)
+    @Slot(int, object)
+    def folder_scanned(self, generation, result):
+        # Ignore results from folders that were closed or replaced during scanning.
+        if generation != self.generation or self.scan_cancel is None or self.scan_cancel.is_set():
+            return
+        self.scan_cancel = None
+        if isinstance(result, str):
+            self.gallery.error = 'Unable to scan folder.'
+            self.gallery.invalidate()
+            self.clear_status()
+            notice(self, 'Open parent folder', result)
+            return
+        if result is None:
+            return
+        self.pages, self.folder_entries, index = result
+        self.gallery.has_pages = bool(self.pages)
+        self.folder_menu.setEnabled(bool(self.pages))
+        self.jump_action.setEnabled(bool(self.pages))
+        self.save_copy_action.setEnabled(bool(self.pages))
+        self.slider.setValue(100)
         if self.pages:
-            self.show_page(index); self.gallery.setFocus()
+            self.show_page(index)
+            self.gallery.setFocus()
         else:
-            self.gallery.pix=QPixmap(); self.gallery.error='No supported images found.'; self.gallery.invalidate(); self.clear_status(); self.update_resize_limits()
+            self.gallery.pix = QPixmap()
+            self.gallery.error = 'No supported images found.'
+            self.gallery.invalidate()
+            self.clear_status()
+            self.update_resize_limits()
 
-if __name__=='__main__':
-    app=QApplication(sys.argv)
+if __name__ == '__main__':
+    app = QApplication(sys.argv)
     app.setApplicationDisplayName("Simple Folder Gallery")
     app.setWindowIcon(application_icon())
     app.setStyle("Fusion")
-    palette=QPalette()
-    R=QPalette.ColorRole
-    for role,color in {
-        R.Window:'#242424', R.WindowText:'#dddddd',
-        R.Base:'#191919', R.AlternateBase:'#303030',
-        R.Text:'#dddddd', R.Button:'#303030', R.ButtonText:'#dddddd',
-        R.Highlight:'#454545', R.HighlightedText:'#ffffff',
-        R.ToolTipBase:'#303030', R.ToolTipText:'#eeeeee',
-        R.Light:'#505050', R.Midlight:'#404040', R.Mid:'#383838',
-        R.Dark:'#191919', R.Shadow:'#101010',
-        R.Link:'#80b5ed', R.PlaceholderText:'#888888',
+    palette = QPalette()
+    R = QPalette.ColorRole
+    for role, color in {
+        R.Window: '#242424', R.WindowText: '#dddddd',
+        R.Base: '#191919', R.AlternateBase: '#303030',
+        R.Text: '#dddddd', R.Button: '#303030', R.ButtonText: '#dddddd',
+        R.Highlight: '#454545', R.HighlightedText: '#ffffff',
+        R.ToolTipBase: '#303030', R.ToolTipText: '#eeeeee',
+        R.Light: '#505050', R.Midlight: '#404040', R.Mid: '#383838',
+        R.Dark: '#191919', R.Shadow: '#101010',
+        R.Link: '#80b5ed', R.PlaceholderText: '#888888',
     }.items():
-        palette.setColor(role,QColor(color))
-    for role in (R.WindowText,R.Text,R.ButtonText,R.HighlightedText):
-        palette.setColor(QPalette.ColorGroup.Disabled,role,QColor('#777777'))
+        palette.setColor(role, QColor(color))
+    for role in (R.WindowText, R.Text, R.ButtonText, R.HighlightedText):
+        palette.setColor(QPalette.ColorGroup.Disabled, role, QColor('#777777'))
     app.setPalette(palette)
-    window=Window(sys.argv[1] if len(sys.argv)>1 else None); window.show(); sys.exit(app.exec())
+    window = Window(sys.argv[1] if len(sys.argv) > 1 else None)
+    window.show()
+    sys.exit(app.exec())
