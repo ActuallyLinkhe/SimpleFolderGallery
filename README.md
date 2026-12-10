@@ -94,6 +94,25 @@ The script uses PyInstaller and the included `SimpleFolderGallery.spec` configur
 
 Bug reports, suggestions and pull requests are welcome. When reporting a problem, include the version and commit hash shown in the About window, along with steps to reproduce the issue.
 
+### Commit messages
+
+Release changelogs are automatically generated from commit messages. When possible, append one of the following suffixes to your commit message to help categorize changes:
+
+| Suffix | Category |
+| --- | --- |
+| `[feat]` | New features |
+| `[fix]` | Bug fixes |
+| `[perf]` | Performance improvements |
+| `[refactor]` | Code improvements |
+| `[docs]` | Documentation |
+| `[build]` | Build and compilation |
+| `[ci]` | GitHub Actions |
+| `[skip]` | Excluded from changelog |
+
+For example: `Added new feature [feat]`
+
+Suffixes are case-insensitive and optional. Commits without a recognized suffix are listed under **Other changes** in the release changelog.
+
 ## License
 
 Simple Folder Gallery is licensed under the [Mozilla Public License 2.0](LICENSE).
