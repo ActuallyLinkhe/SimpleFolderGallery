@@ -55,6 +55,68 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python -m PyInstaller --clean --noconfirm SimpleFolderGallery.spec
 
+      - name: Generate changelog
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          @'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          def run(*args):
+              return subprocess.check_output(args, encoding="utf-8").strip()
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          tag = "v" + os.environ["RELEASE_VERSION"] + "r"
+          base = f"https://github.com/{repo}"
+          releases = set(run("gh", "api", "--paginate", f"repos/{repo}/releases",
+                             "--jq", ".[] | select(.draft == false and .prerelease == false) | .tag_name").splitlines())
+          tags = run("git", "tag", "--merged", sha).splitlines()
+          by_commit = {}
+          for candidate in tags:
+              if candidate in releases and re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)r", candidate):
+                  commit = run("git", "rev-list", "-n", "1", candidate)
+                  by_commit.setdefault(commit, []).append(candidate)
+          previous = next((max(by_commit[c], key=lambda t: tuple(map(int, t[1:-1].split("."))))
+                           for c in run("git", "rev-list", "--first-parent", sha).splitlines()
+                           if c in by_commit), None)
+          revision = f"{previous}..{sha}" if previous else sha
+          categories = {
+              "feat": "New features", "fix": "Bug fixes",
+              "perf": "Performance improvements", "refactor": "Code improvements",
+              "docs": "Documentation", "build": "Build and compilation",
+              "ci": "GitHub Actions", "other": "Other changes",
+          }
+          entries = {key: [] for key in categories}
+          for line in run("git", "log", "--first-parent", "--format=%H%x09%s", revision).splitlines():
+              commit, subject = line.split("\t", 1)
+              match = re.search(r"\s*\[(feat|fix|perf|refactor|docs|build|ci|skip)\]\s*$", subject, re.I)
+              key = match.group(1).lower() if match else "other"
+              if key == "skip":
+                  continue
+              if match:
+                  subject = subject[:match.start()].strip()
+              subject = re.sub(r"([\\`*_{}\[\]<>])", r"\\\1", subject or "(No subject)")
+              entries[key].append(f"- {subject} ([{commit[:7]}]({base}/commit/{commit}))")
+          notes = ["## What's changed", ""]
+          for key, heading in categories.items():
+              if entries[key]:
+                  notes.extend([f"### {heading}", *entries[key], ""])
+          if not any(entries.values()):
+              notes.extend(["No changelog entries.", ""])
+          if previous:
+              notes.append(f"**Full changelog:** [{previous}...{tag}]({base}/compare/{previous}...{tag})")
+          else:
+              notes.append(f"**Commit history:** [{tag}]({base}/commits/{tag})")
+          Path("release-notes.md").write_text("\n".join(notes) + "\n", encoding="utf-8")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Changelog generation failed." }
+
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
@@ -62,4 +124,5 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: v${{ inputs.version }}r
           files: dist/Simple Folder Gallery.exe
+          body_path: release-notes.md
           fail_on_unmatched_files: true
