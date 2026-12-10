@@ -31,8 +31,6 @@ Collection/
     └── page_1.png
 ```
 
-Folders beginning with `[number]` or `[number-number]` are sorted numerically. Other folder names are supported as well. Images with numbers at the end of their filenames are sorted by those numbers, so `page_2.png` comes before `page_10.png`.
-
 Images directly inside the parent folder are also included. Supported image formats depend on the Qt image readers available to the application.
 
 ## Controls
