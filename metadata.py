@@ -17,7 +17,8 @@ def git(*args):
 def local_info():
     commit = git('rev-parse','HEAD')
     names = git('log','--format=%aN', 'HEAD').splitlines() if commit else []
-    return dict(version='source',commit=commit or 'unknown',contributors=[dict(name=n,url='') for n in sorted(set(names),key=str.casefold) if n])
+    modified = bool(git('status', '--porcelain=v1', '--untracked-files=normal')) if commit else False
+    return dict(version='source',commit=commit or 'unknown',modified=modified,contributors=[dict(name=n,url='') for n in sorted(set(names),key=str.casefold) if n])
 
 
 def load_info():

@@ -413,7 +413,10 @@ class AboutDialog(StyledDialog):
                 except RuntimeError: pass
             threading.Thread(target=worker,daemon=True).start()
     def render(self,info):
-        self.version_label.setText('version: '+html.escape(info['version'])+' ('+html.escape(info['commit'][:7])+')')
+        commit = info['commit'][:7]
+        if info['version'] == 'source' and info.get('modified', False):
+            commit += '-modified'
+        self.version_label.setText('version: '+html.escape(info['version'])+' ('+html.escape(commit)+')')
         names=[]
         for person in info['contributors']:
             name=html.escape(person['name']).replace(' ','&nbsp;')
