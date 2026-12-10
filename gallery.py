@@ -39,6 +39,32 @@ class Decode(QRunnable):
         # Decode at native resolution; never set a screen-dependent scaled size.
         self.signals.done.emit(self.generation,self.index,reader.read())
 
+def scan_folder(root, formats, initial_image, cancelled):
+    groups=[]
+    for directory,_,names in os.walk(root):
+        if cancelled.is_set(): return None
+        files=[]
+        for name in names:
+            if cancelled.is_set(): return None
+            if Path(name).suffix.lower().lstrip('.') in formats:
+                files.append(Path(directory)/name)
+        if initial_image is not None and Path(directory)==root and initial_image not in files:
+            files.append(initial_image)
+        if files: groups.append((Path(directory).relative_to(root),sorted(files,key=page_key)))
+    if cancelled.is_set(): return None
+    groups.sort(key=lambda g:tuple(folder_key(s) for s in g[0].parts))
+    pages=[]; entries=[]; index=0
+    target=os.path.normcase(str(initial_image)) if initial_image is not None else None
+    for group,(folder,files) in enumerate(groups):
+        if cancelled.is_set(): return None
+        entries.append((str(folder) if folder.parts else '(Root folder)',len(pages)))
+        for i,f in enumerate(files):
+            if cancelled.is_set(): return None
+            if target is not None and os.path.normcase(str(f))==target: index=len(pages)
+            pages.append((f,group,i+1,len(files)))
+    return pages,entries,index
+
+
 class Gallery(QWidget):
     step = Signal(int)
     zoomStep = Signal(int)
@@ -452,8 +478,11 @@ class BindCapture(StyledDialog):
         e.accept()
 
 class Window(QMainWindow):
+    scan_finished=Signal(int,object)
     def __init__(self, launch_image=None):
         super().__init__(); self.fixed_mode=False; self.setWindowTitle('Simple Folder Gallery'); self.resize(500,500); self.pages=[]; self.parent_path=None; self.index=0; self.generation=0; self.cache=OrderedDict(); self.skipped=set(); self.pending={}; self.pool=QThreadPool(self); self.pool.setMaxThreadCount(2)
+        self.scan_cancel=None
+        self.scan_finished.connect(self.folder_scanned,Qt.ConnectionType.QueuedConnection)
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
         self.setAcceptDrops(True)
         self.settings=QSettings('FolderGallery','FolderGallery')
@@ -691,6 +720,7 @@ class Window(QMainWindow):
             self.sync_frame()
 
     def closeEvent(self, event):
+        self.cancel_scan()
         # Save the ordinary window, not the temporary image-only geometry.
         if self.fixed_mode:
             self.toggle_fixed()
@@ -891,7 +921,12 @@ class Window(QMainWindow):
                 del self.cache[victim]
                 self.skipped.add(victim)
         self.schedule()
+    def cancel_scan(self):
+        if self.scan_cancel is not None:
+            self.scan_cancel.set(); self.scan_cancel=None
+
     def close_folder(self):
+        self.cancel_scan()
         self.generation+=1
         self.parent_path=None; self.pages=[]; self.folder_entries=[]; self.index=0
         self.cache.clear(); self.skipped.clear()
@@ -957,21 +992,35 @@ class Window(QMainWindow):
         if add_recent:
             self.recent=[path]+[p for p in self.recent if os.path.normcase(p)!=os.path.normcase(path)]; self.recent=self.recent[:10]; self.settings.setValue('recent',self.recent)
         self.settings.sync(); self.refresh_recent()
-        self.generation+=1; self.cache.clear(); self.skipped.clear(); self.status.setText('Scanning…'); groups=[]; root=Path(path)
-        formats={bytes(x).decode().lower() for x in QImageReader.supportedImageFormats()}
-        for directory,_,names in os.walk(root):
-            files=[Path(directory)/n for n in names if Path(n).suffix.lower().lstrip('.') in formats]
-            if initial_image is not None and Path(directory)==root and initial_image not in files: files.append(initial_image)
-            if files: groups.append((Path(directory).relative_to(root),sorted(files,key=page_key)))
-        groups.sort(key=lambda g:tuple(folder_key(s) for s in g[0].parts)); self.pages=[]; self.folder_entries=[]
-        for group,(folder,files) in enumerate(groups):
-            self.folder_entries.append((str(folder) if folder.parts else '(Root folder)',len(self.pages)))
-            self.pages.extend((f,group,i+1,len(files)) for i,f in enumerate(files))
+        self.close_folder()
         self.parent_path=path; self.gallery.has_parent=True; self.close_action.setEnabled(True)
+        self.gallery.error='Scanning…'; self.gallery.invalidate()
+        self.status.setText('Scanning…'); self.update_bottom_items()
+        generation=self.generation
+        cancelled=threading.Event(); self.scan_cancel=cancelled
+        formats={bytes(x).decode().lower() for x in QImageReader.supportedImageFormats()}
+        def worker():
+            try:
+                result=scan_folder(Path(path),formats,initial_image,cancelled)
+            except Exception as exc:
+                result=str(exc)
+            if not cancelled.is_set():
+                try: self.scan_finished.emit(generation,result)
+                except RuntimeError: pass
+        threading.Thread(target=worker,daemon=True).start()
+
+    @Slot(int,object)
+    def folder_scanned(self,generation,result):
+        if generation!=self.generation or self.scan_cancel is None or self.scan_cancel.is_set(): return
+        self.scan_cancel=None
+        if isinstance(result,str):
+            self.gallery.error='Unable to scan folder.'; self.gallery.invalidate(); self.clear_status()
+            notice(self,'Open parent folder',result); return
+        if result is None: return
+        self.pages,self.folder_entries,index=result
         self.gallery.has_pages=bool(self.pages)
         self.folder_menu.setEnabled(bool(self.pages)); self.jump_action.setEnabled(bool(self.pages)); self.save_copy_action.setEnabled(bool(self.pages)); self.slider.setValue(100)
         if self.pages:
-            index=next((i for i,p in enumerate(self.pages) if initial_image is not None and os.path.normcase(str(p[0]))==os.path.normcase(str(initial_image))),0)
             self.show_page(index); self.gallery.setFocus()
         else:
             self.gallery.pix=QPixmap(); self.gallery.error='No supported images found.'; self.gallery.invalidate(); self.clear_status(); self.update_resize_limits()
