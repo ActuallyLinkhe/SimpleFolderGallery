@@ -1,0 +1,34 @@
+name: Daily pre-release
+on:
+  schedule:
+    - cron: '0 3 * * *'
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: release-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Select and validate build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/workflows/release_tools.py publish
+      - name: Publish pre-release
+        if: env.PUBLISH_VERSION != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.PUBLISH_VERSION }}
+          name: ${{ env.PUBLISH_VERSION }}
+          target_commitish: ${{ env.PUBLISH_SHA }}
+          prerelease: true
+          make_latest: false
+          files: downloaded/dist/Simple Folder Gallery.exe
+          body_path: release-notes.md
+          fail_on_unmatched_files: true

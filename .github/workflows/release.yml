@@ -13,11 +13,12 @@ permissions:
   contents: write
 
 concurrency:
-  group: official-release
+  group: release-publication
   cancel-in-progress: false
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
