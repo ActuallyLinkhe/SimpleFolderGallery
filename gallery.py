@@ -4,7 +4,8 @@ from metadata import load_info, enrich, ROOT, REPO
 from pathlib import Path
 from collections import OrderedDict
 from PIL import Image
-from PySide6.QtCore import Qt, QEvent, QRect, QTimer, QPointF, QRectF, Signal, QObject, QRunnable, QThreadPool, Slot, QSettings, QSize, QPoint
+from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
+from PySide6.QtCore import QUrl, Qt, QEvent, QRect, QTimer, QPointF, QRectF, Signal, QObject, QRunnable, QThreadPool, Slot, QSettings, QSize, QPoint
 from PySide6.QtGui import QPainter, QColor, QImageReader, QPixmap, QCursor, QImage, QKeySequence, QPalette, QPen, QShortcut, QIcon
 from PySide6.QtPdf import QPdfDocument
 from PySide6.QtWidgets import (
@@ -66,7 +67,7 @@ KEY_NAMES = {
 }
 EMPTY_TEXT = 'Choose the parent folder to start reading.\nDouble click to open a parent folder.'
 
-DEFAULTS = {'zoom': 'Ctrl', 'pan': 'Middle mouse button', 'vertical': 'Shift', 'horizontal': 'Alt', 'play': 'Key:75', 'prev_frame': 'Key:74', 'next_frame': 'Key:76'}
+DEFAULTS = {'zoom': 'Ctrl', 'pan': 'Middle mouse button', 'vertical': 'Shift', 'horizontal': 'Alt', 'play': 'Key:75', 'prev_frame': 'Key:74', 'next_frame': 'Key:76', 'mute': 'Key:77'}
 
 
 def binding_name(value):
@@ -95,6 +96,13 @@ def render_psd(path):
         # Copy the buffer so Qt owns the pixels after this worker returns.
         return QImage(pixels, width, height, width * 4,
                       QImage.Format.Format_RGBA8888).copy()
+
+
+VIDEO_EXTENSIONS = {'.mp4', '.m4v', '.mkv', '.webm', '.mov', '.avi', '.wmv', '.mpeg', '.mpg'}
+VOLUME_KEYS = {Qt.Key.Key_Up: 5, Qt.Key.Key_Down: -5, Qt.Key.Key_Right: 1, Qt.Key.Key_Left: -1}
+
+def is_video(path):
+    return path.suffix.lower() in VIDEO_EXTENSIONS
 
 
 ANIMATION_EXTENSIONS = {'.gif', '.webp', '.png', '.apng'}
@@ -260,7 +268,7 @@ def scan_folder(root, formats, initial_image, cancelled):
         for name in names:
             if cancelled.is_set():
                 return None
-            if is_pdf(Path(name)) or is_psd(Path(name)) or Path(name).suffix.lower() == '.apng' or Path(name).suffix.lower().lstrip('.') in formats:
+            if is_video(Path(name)) or is_pdf(Path(name)) or is_psd(Path(name)) or Path(name).suffix.lower() == '.apng' or Path(name).suffix.lower().lstrip('.') in formats:
                 files.append(Path(directory) / name)
         if initial_image is not None and Path(directory) == initial_image.parent and initial_image not in files:
             files.append(initial_image)
@@ -892,7 +900,7 @@ class BindCapture(StyledDialog):
         if e.key() == Qt.Key.Key_Escape:
             self.reject()
             return
-        if e.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F11):
+        if e.key() in VOLUME_KEYS or e.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F11):
             return  # Reserved for fullscreen.
         if e.key() == Qt.Key.Key_Delete:
             self.value = ''
@@ -941,7 +949,7 @@ class Window(QMainWindow):
                 Qt.Key.Key_Space,
                 Qt.Key.Key_Return,
                 Qt.Key.Key_Enter,
-                Qt.Key.Key_F11
+                Qt.Key.Key_F11, *VOLUME_KEYS
             )}:
                 self.bindings[k] = v
                 continue
@@ -962,6 +970,11 @@ class Window(QMainWindow):
         self.gallery = Gallery()
         self.gallery.bindings = self.bindings
         layout.addWidget(self.gallery, 1)
+        self.video = None
+        self.video_sink = None
+        self.video_audio = None
+        self.volume = max(0, min(100, self.settings.value('video/volume', 100, type=int)))
+        self.muted = self.settings.value('video/muted', False, type=bool)
         self.animation = None
         self.animation_durations = []
         self.animation_starts = []
@@ -995,15 +1008,36 @@ class Window(QMainWindow):
             button.setFixedHeight(button_height)
         self.loop_button.setCheckable(True)
         self.loop_button.toggled.connect(self.update_loop_icon)
+        self.loop_button.toggled.connect(self.update_video_loop)
         self.loop_button.setChecked(True)
         for widget in (self.play_button, self.restart_button, self.timeline, self.time_label, self.loop_button):
             playback.addWidget(widget)
             widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.mute_button = QPushButton()
+        self.mute_button.setFixedSize(30, button_height)
+        self.mute_button.setIconSize(QSize(18, 18))
+        self.mute_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.mute_button.clicked.connect(self.toggle_mute)
+        self.volume_slider = QSlider(Qt.Orientation.Horizontal)
+        self.volume_slider.setRange(0, 100)
+        self.volume_slider.setFixedWidth(75)
+        self.volume_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.volume_slider.setValue(self.volume)
+        self.volume_slider.valueChanged.connect(self.set_volume)
+        playback.addWidget(self.mute_button)
+        playback.addWidget(self.volume_slider)
+        self.update_volume_controls()
+        self.volume_shortcuts = []
+        for key, delta in VOLUME_KEYS.items():
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.setAutoRepeat(True)
+            shortcut.activated.connect(lambda d=delta: self.set_volume(self.volume + d))
+            self.volume_shortcuts.append(shortcut)
         self.playback_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         layout.addWidget(self.playback_bar)
         self.playback_bar.hide()
         self.play_button.clicked.connect(self.toggle_animation)
-        self.restart_button.clicked.connect(lambda: self.request_animation_frame(0))
+        self.restart_button.clicked.connect(self.restart_media)
         self.timeline.valueChanged.connect(self.seek_animation)
         self.timeline.sliderPressed.connect(self.animation_timer.stop)
         self.timeline.sliderReleased.connect(self.resume_animation_timer)
@@ -1715,7 +1749,8 @@ class Window(QMainWindow):
             ('horizontal', 'Horizontal panning modifier'),
             ('play', 'Play / Pause'),
             ('prev_frame', 'Previous animation frame'),
-            ('next_frame', 'Next animation frame')
+            ('next_frame', 'Next frame'),
+            ('mute', 'Mute / Unmute')
         ]:
             field = QPushButton()
             field.setMinimumWidth(150)
@@ -1730,7 +1765,7 @@ class Window(QMainWindow):
             if len(set(assigned)) != len(assigned):
                 notice(dialog, 'Keybinds', 'Choose distinct keys for each action.')
                 return
-            if any(values[k] and not values[k].startswith('Key:') for k in ('play', 'prev_frame', 'next_frame')):
+            if any(values[k] and not values[k].startswith('Key:') for k in ('play', 'prev_frame', 'next_frame', 'mute')):
                 notice(dialog, 'Keybinds', 'Playback shortcuts require a keyboard key.')
                 return
             self.bindings = values.copy()
@@ -1765,10 +1800,17 @@ class Window(QMainWindow):
                 shortcut.setAutoRepeat(False)
                 shortcut.activated.connect(callback)
                 self.animation_shortcuts.append(shortcut)
+        self.mute_shortcut = None
+        value = self.bindings.get('mute', '')
+        if value.startswith('Key:'):
+            self.mute_shortcut = QShortcut(QKeySequence(int(value[4:])), self)
+            self.mute_shortcut.setAutoRepeat(False)
+            self.mute_shortcut.activated.connect(self.toggle_mute)
+            self.animation_shortcuts.append(self.mute_shortcut)
         self.sync_playback_bar()
 
     def update_play_button(self):
-        playing = self.animation_playing
+        playing = self.video.playbackState() == QMediaPlayer.PlaybackState.PlayingState if self.video is not None else self.animation_playing
         self.play_button.setIcon(self.playback_icon("pause" if playing else "play"))
         label = 'Pause' if playing else 'Play'
         self.play_button.setToolTip(label)
@@ -1789,16 +1831,29 @@ class Window(QMainWindow):
         return self._media_icons[name]
 
     def sync_playback_bar(self):
-        active = bool(self.animation_durations) and not self.fixed_mode
+        active = (bool(self.animation_durations) or self.video is not None) and not self.fixed_mode
         self.playback_bar.setVisible(active and not self.gallery.fullscreen)
         for shortcut in self.animation_shortcuts:
             shortcut.setEnabled(active)
+        video_active = self.video is not None and not self.fixed_mode
+        if self.mute_shortcut is not None:
+            self.mute_shortcut.setEnabled(video_active)
+        for shortcut in self.volume_shortcuts:
+            shortcut.setEnabled(video_active)
+        self.mute_button.setVisible(video_active)
+        self.volume_slider.setVisible(video_active)
 
     def stop_animation(self):
+        self.stop_video()
         self.animation_timer.stop()
         if self.animation is not None:
             self.animation.stop()
-            self.animation = None
+            self.video = None
+        self.video_sink = None
+        self.video_audio = None
+        self.volume = max(0, min(100, self.settings.value('video/volume', 100, type=int)))
+        self.muted = self.settings.value('video/muted', False, type=bool)
+        self.animation = None
         self.animation_durations = []
         self.animation_playing = False
         self.animation_waiting = False
@@ -1881,6 +1936,14 @@ class Window(QMainWindow):
         self.request_animation_frame(index)
 
     def toggle_animation(self):
+        if self.video is not None and not self.fixed_mode:
+            if self.video.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+                self.video.pause()
+            else:
+                if self.video.mediaStatus() == QMediaPlayer.MediaStatus.EndOfMedia:
+                    self.video.setPosition(0)
+                self.video.play()
+            return
         if self.fixed_mode or not self.animation_durations:
             return
         self.animation_playing = not self.animation_playing
@@ -1893,13 +1956,132 @@ class Window(QMainWindow):
             self.resume_animation_timer()
 
     def seek_animation(self, ms):
+        if self.video is not None:
+            self.video.setPosition(ms)
+            return
         if self.animation_durations:
             index = min(len(self.animation_durations) - 1, bisect.bisect_right(self.animation_starts, ms) - 1)
             self.request_animation_frame(index)
 
     def step_animation(self, direction):
+        if self.video is not None:
+            if not self.fixed_mode and self.video.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                self.video.pause()
+                self.video.setPosition(max(0, min(self.video.duration(), self.video.position() + direction * self.video_frame_ms)))
+            return
         if not self.fixed_mode and self.animation_durations and not self.animation_playing:
             self.request_animation_frame(max(0, min(len(self.animation_durations) - 1, self.animation_index + direction)))
+
+    def update_volume_controls(self):
+        self.mute_button.setIcon(self.media_icon('volume-off' if self.muted else 'volume-on'))
+        self.mute_button.setToolTip('Unmute' if self.muted else 'Mute')
+        self.volume_slider.setToolTip(f'Volume: {self.volume}%')
+
+    def set_volume(self, value):
+        self.volume = max(0, min(100, value))
+        self.volume_slider.blockSignals(True)
+        self.volume_slider.setValue(self.volume)
+        self.volume_slider.blockSignals(False)
+        if self.video_audio is not None:
+            self.video_audio.setVolume(self.volume / 100)
+        self.settings.setValue('video/volume', self.volume)
+        self.update_volume_controls()
+
+    def toggle_mute(self):
+        if self.video is None or self.fixed_mode:
+            return
+        self.muted = not self.muted
+        self.video_audio.setMuted(self.muted)
+        self.settings.setValue('video/muted', self.muted)
+        self.update_volume_controls()
+
+    def update_video_loop(self, enabled):
+        if self.video is not None:
+            self.video.setLoops(-1 if enabled else 1)
+
+    def restart_media(self):
+        if self.video is not None:
+            self.video.setPosition(0)
+        else:
+            self.request_animation_frame(0)
+
+    def start_video(self, path):
+        player = QMediaPlayer(self)
+        self.video = player
+        self.video_frame_ms = 40
+        self.video_audio = QAudioOutput(player)
+        self.video_audio.setVolume(self.volume / 100)
+        self.video_audio.setMuted(self.muted)
+        self.video_sink = QVideoSink(player)
+        player.setAudioOutput(self.video_audio)
+        player.setVideoOutput(self.video_sink)
+        self.video_sink.videoFrameChanged.connect(self.video_frame)
+        player.positionChanged.connect(self.video_position)
+        player.durationChanged.connect(self.video_duration)
+        player.playbackStateChanged.connect(self.video_state)
+        player.errorOccurred.connect(self.video_error)
+        self.loop_button.setChecked(True)
+        self.update_video_loop(True)
+        self.timeline.blockSignals(True)
+        self.timeline.setRange(0, 0)
+        self.timeline.blockSignals(False)
+        self.time_label.setText('0:00 / 0:00')
+        self.sync_playback_bar()
+        player.setSource(QUrl.fromLocalFile(str(path)))
+        player.play()
+
+    def stop_video(self):
+        player = self.video
+        if player is None:
+            return
+        self.video = None
+        self.video_sink = None
+        self.video_audio = None
+        player.stop()
+        player.setSource(QUrl())
+        player.deleteLater()
+
+    def video_frame(self, frame):
+        if self.sender() is not self.video_sink or not frame.isValid():
+            return
+        image = frame.toImage()
+        if image.isNull():
+            return
+        if frame.endTime() > frame.startTime() >= 0:
+            self.video_frame_ms = max(1, round((frame.endTime() - frame.startTime()) / 1000))
+        first = self.gallery.pix.isNull()
+        self.gallery.pix = QPixmap.fromImage(image)
+        self.gallery.invalidate()
+        if first:
+            self.update_resize_limits()
+
+    def video_position(self, position):
+        if self.sender() is not self.video:
+            return
+        self.timeline.blockSignals(True)
+        if not self.timeline.isSliderDown():
+            self.timeline.setValue(min(position, self.timeline.maximum()))
+        self.timeline.blockSignals(False)
+        def stamp(ms):
+            return f'{ms // 60000}:{ms // 1000 % 60:02d}'
+        self.time_label.setText(f'{stamp(position)} / {stamp(self.video.duration())}')
+
+    def video_duration(self, duration):
+        if self.sender() is self.video:
+            self.timeline.blockSignals(True)
+            self.timeline.setRange(0, min(duration, 2147483647))
+            self.timeline.blockSignals(False)
+            self.video_position(self.video.position())
+
+    def video_state(self, state):
+        if self.sender() is self.video:
+            self.update_play_button()
+
+    def video_error(self, error, message):
+        if self.sender() is self.video:
+            self.gallery.error = 'Video playback failed: ' + message
+            self.gallery.invalidate()
+            self.status.setToolTip(message)
 
     def change_zoom(self, v):
         self.size.setText(f'{v}%')
@@ -1930,6 +2112,8 @@ class Window(QMainWindow):
             self.gallery.error = 'Loading…'
             self.gallery.invalidate()
         self.update_resize_limits()
+        if is_video(path):
+            self.start_video(path)
         self.schedule()
         if animation_candidate(path):
             self.start_animation(path)
@@ -1950,7 +2134,7 @@ class Window(QMainWindow):
             if len(self.pending) >= 2:
                 break
             key = (self.generation, i)
-            if i in self.cache or i in self.skipped or key in self.pending:
+            if is_video(self.pages[i][0]) or i in self.cache or i in self.skipped or key in self.pending:
                 continue
             job = Decode(self.generation, i, self.pages[i][0], self.pages[i][4])
             job.signals.done.connect(self.decoded, Qt.ConnectionType.QueuedConnection)
@@ -2069,7 +2253,7 @@ class Window(QMainWindow):
             return
         # Copy decoded image pixels, not the file or the scaled viewport.
         # Future animated media can supply its current frame here.
-        image = self.gallery.pix.toImage() if self.animation_durations else self.cache.get(self.index)
+        image = self.gallery.pix.toImage() if self.animation_durations or self.video is not None else self.cache.get(self.index)
         if image is None or image.isNull():
             image = self.gallery.pix.toImage()
         QApplication.clipboard().setImage(image)
@@ -2114,7 +2298,7 @@ class Window(QMainWindow):
             if not url.isLocalFile():
                 continue
             path = url.toLocalFile()
-            if Path(path).is_file() and (is_pdf(Path(path)) or is_psd(Path(path)) or Path(path).suffix.lower() == '.apng' or QImageReader(path).canRead()):
+            if Path(path).is_file() and (is_video(Path(path)) or is_pdf(Path(path)) or is_psd(Path(path)) or Path(path).suffix.lower() == '.apng' or QImageReader(path).canRead()):
                 return path
         return None
 
@@ -2136,7 +2320,7 @@ class Window(QMainWindow):
 
     def open_image(self, path):
         image = Path(os.path.abspath(path))
-        if not image.is_file() or not (is_pdf(image) or is_psd(image) or image.suffix.lower() == '.apng' or QImageReader(str(image)).canRead()):
+        if not image.is_file() or not (is_video(image) or is_pdf(image) or is_psd(image) or image.suffix.lower() == '.apng' or QImageReader(str(image)).canRead()):
             notice(self, 'Open image', 'The selected file is not a readable image.')
             return
         self.load_folder(str(image.parent), add_recent=False, initial_image=image)
