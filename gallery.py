@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QSpinBox,
     QMessageBox,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QAbstractItemView,
@@ -852,6 +853,8 @@ class Window(QMainWindow):
         view = bar.addMenu('View')
         self.folder_menu = view.addAction('Folders…', self.choose_folder)
         self.folder_menu.setEnabled(False)
+        self.files_action = view.addAction('Files…', self.choose_file)
+        self.files_action.setEnabled(False)
         self.jump_action = view.addAction('Jump to…', self.jump)
         self.jump_action.setEnabled(False)
         view.addSeparator()
@@ -877,6 +880,7 @@ class Window(QMainWindow):
         self.about_action = about.addAction('About Simple Folder Gallery', lambda: show_about(self))
         for action, sequence in (
             (self.folder_menu, 'Ctrl+E'),
+            (self.files_action, 'Ctrl+Shift+F'),
             (self.jump_action, 'Ctrl+F'),
             (reload, 'F4'),
             (self.keybinds_action, 'F9'),
@@ -1292,6 +1296,10 @@ class Window(QMainWindow):
         dialog = StyledDialog(self, 'Folders')
         dialog.resize(460, 420)
         layout = QVBoxLayout(dialog.body)
+        search = QLineEdit()
+        search.setPlaceholderText("Search folders…")
+        search.setClearButtonEnabled(True)
+        layout.addWidget(search)
         listing = QListWidget()
         listing.setTextElideMode(Qt.TextElideMode.ElideRight)
         listing.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -1306,11 +1314,130 @@ class Window(QMainWindow):
         listing.scrollToItem(listing.currentItem())
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         layout.addWidget(buttons)
+        ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
+
+        def update_ok():
+            item = listing.currentItem()
+            ok.setEnabled(item is not None and not item.isHidden())
+
+        def filter_folders(text):
+            query = text.strip().casefold()
+            current = listing.currentItem()
+            first = None
+            for row in range(listing.count()):
+                item = listing.item(row)
+                matches = query in item.text().casefold()
+                item.setHidden(not matches)
+                if matches and first is None:
+                    first = item
+            if current is None or current.isHidden():
+                listing.setCurrentItem(first)
+                if first is None:
+                    listing.setCurrentRow(-1)
+            if listing.currentItem() is not None:
+                listing.scrollToItem(listing.currentItem())
+            update_ok()
+
+        search.textChanged.connect(filter_folders)
+        listing.currentItemChanged.connect(lambda *_: update_ok())
+        update_ok()
+        search.setFocus()
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         listing.itemDoubleClicked.connect(lambda _: dialog.accept())
-        if dialog.exec() and listing.currentItem():
+        if dialog.exec() and listing.currentItem() and not listing.currentItem().isHidden():
             self.show_page(listing.currentItem().data(Qt.ItemDataRole.UserRole))
+            self.gallery.setFocus()
+
+    def choose_file(self):
+        if not self.pages:
+            return
+        dialog = StyledDialog(self, 'Files')
+        dialog.resize(650, 460)
+        layout = QVBoxLayout(dialog.body)
+        scope_row = QHBoxLayout()
+        scope_row.addWidget(QLabel('Folder:'))
+        scope = QComboBox()
+        scope.addItem('Entire collection', -1)
+        for group, (name, _) in enumerate(self.folder_entries):
+            scope.addItem(name, group)
+        scope_row.addWidget(scope, 1)
+        layout.addLayout(scope_row)
+        search = QLineEdit()
+        search.setPlaceholderText('Search filenames…')
+        search.setClearButtonEnabled(True)
+        layout.addWidget(search)
+        listing = QListWidget()
+        listing.setTextElideMode(Qt.TextElideMode.ElideRight)
+        listing.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        listing.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        listing.setUniformItemSizes(True)
+        layout.addWidget(listing, 1)
+        role = Qt.ItemDataRole.UserRole
+        rows = []
+        for index, (path, group, local, total) in enumerate(self.pages):
+            folder = self.folder_entries[group][0]
+            item = QListWidgetItem(f'{path.name} — {folder} — #{index + 1}')
+            item.setToolTip(f'{path}\nOverall page: {index + 1}')
+            item.setData(role, index)
+            listing.addItem(item)
+            rows.append((item, group, path.name.casefold()))
+        listing.setCurrentRow(self.index)
+        footer = QHBoxLayout()
+        count = QLabel()
+        footer.addWidget(count)
+        footer.addStretch(1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        footer.addWidget(buttons)
+        layout.addLayout(footer)
+        ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        ok.setDefault(True)
+
+        def update_ok():
+            item = listing.currentItem()
+            ok.setEnabled(item is not None and not item.isHidden())
+
+        def filter_files():
+            query = search.text().strip().casefold()
+            group = scope.currentData()
+            current = listing.currentItem()
+            first = None
+            matches = 0
+            listing.setUpdatesEnabled(False)
+            try:
+                for item, file_group, filename in rows:
+                    visible = (group == -1 or group == file_group) and query in filename
+                    item.setHidden(not visible)
+                    if visible:
+                        matches += 1
+                        if first is None:
+                            first = item
+                if current is None or current.isHidden():
+                    if first is None:
+                        listing.setCurrentRow(-1)
+                    else:
+                        listing.setCurrentItem(first)
+                if listing.currentItem() is not None:
+                    listing.scrollToItem(listing.currentItem())
+            finally:
+                listing.setUpdatesEnabled(True)
+            count.setText(f'{matches} of {len(rows)} files')
+            update_ok()
+
+        def accept_selection():
+            if ok.isEnabled():
+                dialog.accept()
+
+        scope.currentIndexChanged.connect(lambda _: filter_files())
+        search.textChanged.connect(lambda _: filter_files())
+        listing.currentItemChanged.connect(lambda *_: update_ok())
+        buttons.accepted.connect(accept_selection)
+        buttons.rejected.connect(dialog.reject)
+        listing.itemDoubleClicked.connect(lambda _: accept_selection())
+        filter_files()
+        search.setFocus()
+        if dialog.exec() and listing.currentItem() and not listing.currentItem().isHidden():
+            self.show_page(listing.currentItem().data(role))
             self.gallery.setFocus()
 
     def keybinds(self):
@@ -1459,6 +1586,7 @@ class Window(QMainWindow):
         self.update_resize_limits()
         self.close_action.setEnabled(False)
         self.folder_menu.setEnabled(False)
+        self.files_action.setEnabled(False)
         self.jump_action.setEnabled(False)
         self.save_copy_action.setEnabled(False)
         self.gallery.setFocus()
@@ -1586,6 +1714,7 @@ class Window(QMainWindow):
         self.pages, self.folder_entries, index = result
         self.gallery.has_pages = bool(self.pages)
         self.folder_menu.setEnabled(bool(self.pages))
+        self.files_action.setEnabled(bool(self.pages))
         self.jump_action.setEnabled(bool(self.pages))
         self.save_copy_action.setEnabled(bool(self.pages))
         self.slider.setValue(100)
