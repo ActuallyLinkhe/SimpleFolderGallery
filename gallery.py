@@ -2,6 +2,7 @@ import os, re, sys, shutil, math, html, threading
 from metadata import load_info, enrich, ROOT, REPO
 from pathlib import Path
 from collections import OrderedDict
+from PIL import Image
 from PySide6.QtCore import Qt, QEvent, QRect, QTimer, QPointF, QRectF, Signal, QObject, QRunnable, QThreadPool, Slot, QSettings, QSize, QPoint
 from PySide6.QtGui import QPainter, QColor, QImageReader, QPixmap, QCursor, QImage, QKeySequence, QPalette, QPen, QShortcut, QIcon
 from PySide6.QtPdf import QPdfDocument
@@ -80,6 +81,21 @@ def is_pdf(path):
     return path.suffix.lower() == '.pdf'
 
 
+def is_psd(path):
+    return path.suffix.lower() == '.psd'
+
+
+def render_psd(path):
+    # Read the saved composite, not individual Photoshop layers.
+    with Image.open(path, formats=['PSD']) as source:
+        composite = source.convert('RGBA')
+        width, height = composite.size
+        pixels = composite.tobytes()
+        # Copy the buffer so Qt owns the pixels after this worker returns.
+        return QImage(pixels, width, height, width * 4,
+                      QImage.Format.Format_RGBA8888).copy()
+
+
 def pdf_page_count(path):
     document = QPdfDocument(None)
     try:
@@ -138,6 +154,8 @@ class Decode(QRunnable):
         try:
             if self.pdf_page is not None:
                 image = render_pdf_page(self.path, self.pdf_page)
+            elif is_psd(self.path):
+                image = render_psd(self.path)
             else:
                 reader = QImageReader(str(self.path))
                 reader.setAutoTransform(True)
@@ -157,7 +175,7 @@ def scan_folder(root, formats, initial_image, cancelled):
         for name in names:
             if cancelled.is_set():
                 return None
-            if is_pdf(Path(name)) or Path(name).suffix.lower().lstrip('.') in formats:
+            if is_pdf(Path(name)) or is_psd(Path(name)) or Path(name).suffix.lower().lstrip('.') in formats:
                 files.append(Path(directory) / name)
         if initial_image is not None and Path(directory) == initial_image.parent and initial_image not in files:
             files.append(initial_image)
@@ -1787,7 +1805,7 @@ class Window(QMainWindow):
             if not url.isLocalFile():
                 continue
             path = url.toLocalFile()
-            if Path(path).is_file() and (is_pdf(Path(path)) or QImageReader(path).canRead()):
+            if Path(path).is_file() and (is_pdf(Path(path)) or is_psd(Path(path)) or QImageReader(path).canRead()):
                 return path
         return None
 
@@ -1809,7 +1827,7 @@ class Window(QMainWindow):
 
     def open_image(self, path):
         image = Path(os.path.abspath(path))
-        if not image.is_file() or not (is_pdf(image) or QImageReader(str(image)).canRead()):
+        if not image.is_file() or not (is_pdf(image) or is_psd(image) or QImageReader(str(image)).canRead()):
             notice(self, 'Open image', 'The selected file is not a readable image.')
             return
         self.load_folder(str(image.parent), add_recent=False, initial_image=image)
