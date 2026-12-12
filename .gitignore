@@ -12,3 +12,11 @@ dist/
 
 # Generated metadata
 build_info.json
+
+# Additional Python bytecode
+*.pyo
+*.pyd
+
+# Windows-generated files
+Thumbs.db
+Desktop.ini
