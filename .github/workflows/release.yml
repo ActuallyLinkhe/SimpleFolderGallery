@@ -3,10 +3,11 @@ name: Build and Release
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: Release version (e.g. 1.0.0 will be displayed as v1.0.0r)
-        required: true
-        type: string
+      major:
+        description: Increment major version
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -23,35 +24,66 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Validate release version
-        shell: pwsh
-        env:
-          RELEASE_VERSION: ${{ inputs.version }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $version = $env:RELEASE_VERSION
-          if ($version -cnotmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') {
-            throw "Invalid version. Use X.Y.Z without the v prefix or r suffix."
-          }
-          $tag = "v${version}r"
-          $existingTag = git ls-remote --tags origin "refs/tags/$tag"
-          if ($LASTEXITCODE -ne 0) { throw "Unable to check existing tags." }
-          if ($existingTag) { throw "Tag $tag already exists." }
-          $releases = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases" --jq '.[].tag_name'
-          if ($LASTEXITCODE -ne 0) { throw "Unable to check existing releases." }
-          if ($releases -contains $tag) { throw "Release $tag already exists." }
-          Write-Host "Version $tag validated successfully."
-
       - uses: actions/setup-python@v5
         with:
           python-version: '3.15.2'
+
+      - name: Determine release version
+        shell: pwsh
+        env:
+          MAJOR_BUMP: ${{ inputs.major }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          @'
+          import json
+          import os
+          import re
+          import subprocess
+
+          def run(*args):
+              return subprocess.check_output(args, encoding="utf-8").strip()
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          pattern = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)r")
+          releases = json.loads(run("gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases"))
+          releases = [release for page in releases for release in page]
+          official = [r for r in releases if not r["draft"] and not r["prerelease"] and pattern.fullmatch(r["tag_name"])]
+          previous = max(official, key=lambda r: tuple(map(int, pattern.fullmatch(r["tag_name"]).groups())))["tag_name"] if official else ""
+          if previous:
+              commit = run("git", "rev-parse", f"refs/tags/{previous}^{{commit}}")
+              if subprocess.run(["git", "merge-base", "--is-ancestor", commit, sha]).returncode != 0:
+                  raise SystemExit(f"Previous release {previous} is not an ancestor of the selected commit.")
+              revision = f"{commit}..{sha}"
+              if not int(run("git", "rev-list", "--count", revision)):
+                  raise SystemExit(f"No new commits since {previous}. Release cancelled.")
+              x, y, z = map(int, pattern.fullmatch(previous).groups())
+              subjects = run("git", "log", "--format=%s", revision).splitlines()
+              if os.environ["MAJOR_BUMP"].lower() == "true":
+                  x, y, z = x + 1, 0, 0
+              elif any(re.search(r"\[feat\]\s*$", subject, re.I) for subject in subjects):
+                  y, z = y + 1, 0
+              else:
+                  z += 1
+              tag = f"v{x}.{y}.{z}r"
+          else:
+              tag = "v1.0.0r"
+          if any(r["tag_name"] == tag for r in releases):
+              raise SystemExit(f"Release {tag} already exists.")
+          if run("git", "ls-remote", "--tags", "origin", f"refs/tags/{tag}"):
+              raise SystemExit(f"Tag {tag} already exists.")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write(f"RELEASE_TAG={tag}\nPREVIOUS_RELEASE={previous}\n")
+          print(f"Release version: {tag} (previous: {previous or 'none'})")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Release version determination failed." }
 
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
 
       - name: Build
         env:
-          GALLERY_VERSION: v${{ inputs.version }}r
+          GALLERY_VERSION: ${{ env.RELEASE_TAG }}
           GH_TOKEN: ${{ github.token }}
         run: python -m PyInstaller --clean --noconfirm SimpleFolderGallery.spec
 
@@ -59,7 +91,6 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_VERSION: ${{ inputs.version }}
         run: |
           @'
           import os
@@ -72,20 +103,10 @@ jobs:
 
           repo = os.environ["GITHUB_REPOSITORY"]
           sha = os.environ["GITHUB_SHA"]
-          tag = "v" + os.environ["RELEASE_VERSION"] + "r"
+          tag = os.environ["RELEASE_TAG"]
           base = f"https://github.com/{repo}"
-          releases = set(run("gh", "api", "--paginate", f"repos/{repo}/releases",
-                             "--jq", ".[] | select(.draft == false and .prerelease == false) | .tag_name").splitlines())
-          tags = run("git", "tag", "--merged", sha).splitlines()
-          by_commit = {}
-          for candidate in tags:
-              if candidate in releases and re.fullmatch(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)r", candidate):
-                  commit = run("git", "rev-list", "-n", "1", candidate)
-                  by_commit.setdefault(commit, []).append(candidate)
-          previous = next((max(by_commit[c], key=lambda t: tuple(map(int, t[1:-1].split("."))))
-                           for c in run("git", "rev-list", "--first-parent", sha).splitlines()
-                           if c in by_commit), None)
-          revision = f"{previous}..{sha}" if previous else sha
+          previous = os.environ["PREVIOUS_RELEASE"]
+          revision = f"refs/tags/{previous}..{sha}" if previous else sha
           categories = {
               "feat": "New features", "fix": "Bug fixes",
               "perf": "Performance improvements", "refactor": "Code improvements",
@@ -93,7 +114,7 @@ jobs:
               "ci": "GitHub Actions", "other": "Other changes",
           }
           entries = {key: [] for key in categories}
-          for line in run("git", "log", "--first-parent", "--format=%H%x09%s", revision).splitlines():
+          for line in run("git", "log", "--format=%H%x09%s", revision).splitlines():
               commit, subject = line.split("\t", 1)
               match = re.search(r"\s*\[(feat|fix|perf|refactor|docs|build|ci|skip)\]\s*$", subject, re.I)
               key = match.group(1).lower() if match else "other"
@@ -120,9 +141,9 @@ jobs:
       - name: Create release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ inputs.version }}r
+          tag_name: ${{ env.RELEASE_TAG }}
           target_commitish: ${{ github.sha }}
-          name: v${{ inputs.version }}r
+          name: ${{ env.RELEASE_TAG }}
           files: dist/Simple Folder Gallery.exe
           body_path: release-notes.md
           fail_on_unmatched_files: true
