@@ -24,7 +24,6 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFormLayout,
     QSpinBox,
-    QMessageBox,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -856,7 +855,18 @@ class AboutDialog(StyledDialog):
             notice = path.read_text(encoding='utf-8')
         except OSError:
             notice = 'Icon license file unavailable.'
-        QMessageBox.information(self, 'Lucide icon license', notice)
+        dialog = StyledDialog(self, 'Lucide icon license')
+        layout = QVBoxLayout(dialog.body)
+        label = QLabel(notice)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(label)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
+        layout.addWidget(buttons)
+        buttons.accepted.connect(dialog.accept)
+        dialog.resize(560, dialog.sizeHint().height())
+        dialog.exec()
 
     def render(self, info):
         commit = info['commit'][:7]
@@ -1161,7 +1171,7 @@ class Window(QMainWindow):
             self.register_menu_shortcut(action, sequence)
         self.slider.valueChanged.connect(self.change_zoom)
         self.gallery.openRequested.connect(self.open_folder)
-        self.gallery.step.connect(lambda d: self.show_page(self.index + d))
+        self.gallery.step.connect(self.navigate_page)
         self.gallery.zoomStep.connect(lambda d: self.slider.setValue(self.slider.value() + d * 10))
         self.fullscreen_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
         self.fullscreen_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
@@ -2086,6 +2096,22 @@ class Window(QMainWindow):
     def change_zoom(self, v):
         self.size.setText(f'{v}%')
         self.gallery.set_zoom(v)
+
+    def navigate_page(self, direction):
+        if self.fixed_mode or not self.pages:
+            return
+        target = self.index + direction
+        if not 0 <= target < len(self.pages):
+            if sys.platform == "win32":
+                import winsound
+                try:
+                    winsound.MessageBeep(winsound.MB_ICONASTERISK)
+                except RuntimeError:
+                    QApplication.beep()
+            else:
+                QApplication.beep()
+            return
+        self.show_page(target)
 
     def show_page(self, i):
         if self.fixed_mode:
