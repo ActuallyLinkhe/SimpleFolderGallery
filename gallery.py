@@ -3,7 +3,8 @@ from contextlib import ExitStack
 from metadata import load_info, enrich, ROOT, REPO
 from pathlib import Path
 from collections import OrderedDict
-from PIL import Image
+import struct
+from PIL import Image, ImageMath
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
 from PySide6.QtCore import QUrl, Qt, QEvent, QRect, QTimer, QPointF, QRectF, Signal, QObject, QRunnable, QThreadPool, Slot, QSettings, QSize, QPoint
 from PySide6.QtGui import QPainter, QColor, QImageReader, QPixmap, QCursor, QImage, QKeySequence, QPalette, QPen, QShortcut, QIcon
@@ -86,15 +87,54 @@ def is_psd(path):
     return path.suffix.lower() == '.psd'
 
 
+def load_psd_composite(path):
+    # Pillow's PSD decoder uses the RGB band count rather than the stored
+    # channel count when locating the RLE data in RGB files with >4 channels.
+    with Image.open(path, formats=['PSD']) as source, open(path, 'rb') as stream:
+        stream.seek(12)
+        channels, height, width, depth, mode = struct.unpack('>HIIHH', stream.read(14))
+        if mode != 3 or depth != 8 or channels <= 4:
+            return source.convert('RGBA')
+        for _ in range(2):
+            stream.seek(struct.unpack('>I', stream.read(4))[0], 1)
+        section_size = struct.unpack('>I', stream.read(4))[0]
+        section_end = stream.tell() + section_size
+        has_alpha = False
+        if section_size >= 6:
+            layer_size = struct.unpack('>I', stream.read(4))[0]
+            if layer_size >= 2:
+                has_alpha = struct.unpack('>h', stream.read(2))[0] < 0
+        stream.seek(section_end)
+        compression = struct.unpack('>H', stream.read(2))[0]
+        if compression not in (0, 1):
+            raise OSError('Unsupported multi-channel PSD compression')
+        if compression == 1:
+            counts = struct.unpack(f'>{channels * height}H', stream.read(channels * height * 2))
+        bands = []
+        for index in range(4 if has_alpha else 3):
+            length = sum(counts[index * height:(index + 1) * height]) if compression == 1 else width * height
+            data = stream.read(length)
+            if len(data) != length:
+                raise OSError('Truncated PSD composite')
+            bands.append(Image.frombytes('L', (width, height), data,
+                                         'packbits' if compression == 1 else 'raw', 'L'))
+        if not has_alpha:
+            return Image.merge('RGB', bands).convert('RGBA')
+        alpha = bands[3]
+        # PSD merged transparency is stored against white. Recover straight RGB.
+        denominator = alpha.point([max(1, value) for value in range(256)])
+        rgb = [ImageMath.lambda_eval(
+            lambda v: v['convert'](((v['c'] - 255) * 255 + v['a'] * 255 + v['d'] / 2) / v['d'], 'L'),
+            c=band, a=alpha, d=denominator) for band in bands[:3]]
+        return Image.merge('RGBA', (*rgb, alpha))
+
+
 def render_psd(path):
-    # Read the saved composite, not individual Photoshop layers.
-    with Image.open(path, formats=['PSD']) as source:
-        composite = source.convert('RGBA')
-        width, height = composite.size
-        pixels = composite.tobytes()
-        # Copy the buffer so Qt owns the pixels after this worker returns.
-        return QImage(pixels, width, height, width * 4,
-                      QImage.Format.Format_RGBA8888).copy()
+    composite = load_psd_composite(path)
+    width, height = composite.size
+    pixels = composite.tobytes()
+    return QImage(pixels, width, height, width * 4,
+                  QImage.Format.Format_RGBA8888).copy()
 
 
 VIDEO_EXTENSIONS = {'.mp4', '.m4v', '.mkv', '.webm', '.mov', '.avi', '.wmv', '.mpeg', '.mpg'}
