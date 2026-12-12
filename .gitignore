@@ -20,3 +20,6 @@ build_info.json
 # Windows-generated files
 Thumbs.db
 Desktop.ini
+
+# Backup files
+*.old
