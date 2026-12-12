@@ -1,4 +1,4 @@
-import os, re, sys, shutil, math, html, threading
+import os, re, sys, shutil, math, html, threading, subprocess
 from metadata import load_info, enrich, ROOT, REPO
 from pathlib import Path
 from collections import OrderedDict
@@ -850,6 +850,12 @@ class Window(QMainWindow):
         self.recent_menu = opened.addMenu('Recent folders')
         self.recent_actions = []
         self.refresh_recent()
+        opened.addSeparator()
+        self.copy_clipboard_action = opened.addAction('Copy to clipboard', self.copy_to_clipboard)
+        self.copy_clipboard_action.setEnabled(False)
+        self.register_menu_shortcut(self.copy_clipboard_action, 'Ctrl+C')
+        self.explorer_action = opened.addAction('Open in Explorer', self.open_in_explorer)
+        self.explorer_action.setEnabled(False)
         view = bar.addMenu('View')
         self.folder_menu = view.addAction('Folders…', self.choose_folder)
         self.folder_menu.setEnabled(False)
@@ -938,7 +944,7 @@ class Window(QMainWindow):
         if self.fixed_mode:
             return
         enabled = not self.gallery.pix.isNull()
-        for action in (self.fullscreen_action, self.fixed_action, self.reset_zoom_action):
+        for action in (self.fullscreen_action, self.fixed_action, self.reset_zoom_action, self.copy_clipboard_action):
             action.setEnabled(enabled)
         for shortcut in (self.fullscreen_shortcut, *self.enter_shortcuts):
             shortcut.setEnabled(enabled or self.isFullScreen())
@@ -1589,6 +1595,31 @@ class Window(QMainWindow):
         self.files_action.setEnabled(False)
         self.jump_action.setEnabled(False)
         self.save_copy_action.setEnabled(False)
+        self.copy_clipboard_action.setEnabled(False)
+        self.explorer_action.setEnabled(False)
+        self.gallery.setFocus()
+
+    def open_in_explorer(self):
+        if self.fixed_mode or sys.platform != 'win32' or not 0 <= self.index < len(self.pages):
+            return
+        path = self.pages[self.index][0]
+        if not path.is_file():
+            notice(self, 'Open in Explorer', 'The original file no longer exists.')
+            return
+        try:
+            subprocess.Popen(['explorer.exe', '/select,' + os.path.normpath(os.path.abspath(path))])
+        except OSError as exc:
+            notice(self, 'Open in Explorer', f'Could not open Explorer: {exc}')
+
+    def copy_to_clipboard(self):
+        if self.fixed_mode or self.gallery.pix.isNull() or not 0 <= self.index < len(self.pages):
+            return
+        # Copy decoded image pixels, not the file or the scaled viewport.
+        # Future animated media can supply its current frame here.
+        image = self.cache.get(self.index)
+        if image is None or image.isNull():
+            image = self.gallery.pix.toImage()
+        QApplication.clipboard().setImage(image)
         self.gallery.setFocus()
 
     def save_page_copy(self):
@@ -1717,6 +1748,7 @@ class Window(QMainWindow):
         self.files_action.setEnabled(bool(self.pages))
         self.jump_action.setEnabled(bool(self.pages))
         self.save_copy_action.setEnabled(bool(self.pages))
+        self.explorer_action.setEnabled(bool(self.pages) and sys.platform == 'win32')
         self.slider.setValue(100)
         if self.pages:
             self.show_page(index)
