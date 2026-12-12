@@ -114,5 +114,3 @@ Suffixes are case-insensitive and optional. Commits without a recognized suffix 
 ## License
 
 Simple Folder Gallery is licensed under the [Mozilla Public License 2.0](LICENSE).
-
-Created by [ActuallyLinkhe](https://github.com/ActuallyLinkhe).
