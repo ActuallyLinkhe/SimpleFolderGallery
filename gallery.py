@@ -1,9 +1,10 @@
-import os, re, sys, shutil, math, html, threading, subprocess
+import os, re, sys, shutil, math, html, threading
 from metadata import load_info, enrich, ROOT, REPO
 from pathlib import Path
 from collections import OrderedDict
 from PySide6.QtCore import Qt, QEvent, QRect, QTimer, QPointF, QRectF, Signal, QObject, QRunnable, QThreadPool, Slot, QSettings, QSize, QPoint
 from PySide6.QtGui import QPainter, QColor, QImageReader, QPixmap, QCursor, QImage, QKeySequence, QPalette, QPen, QShortcut, QIcon
+from PySide6.QtPdf import QPdfDocument
 from PySide6.QtWidgets import (
     QApplication,
     QWidget,
@@ -75,24 +76,75 @@ def binding_name(value):
     return value
 
 
+def is_pdf(path):
+    return path.suffix.lower() == '.pdf'
+
+
+def pdf_page_count(path):
+    document = QPdfDocument(None)
+    try:
+        if document.load(str(path)) != QPdfDocument.Error.None_:
+            return 0
+        return document.pageCount()
+    finally:
+        document.close()
+
+
+def render_pdf_page(path, page):
+    # Each worker owns its document; never share a Qt PDF object across threads.
+    document = QPdfDocument(None)
+    try:
+        if document.load(str(path)) != QPdfDocument.Error.None_:
+            return QImage()
+        if not 0 <= page < document.pageCount():
+            return QImage()
+        points = document.pagePointSize(page)
+        if points.width() <= 0 or points.height() <= 0:
+            return QImage()
+        # PDF points are 1/72 inch. Render at 144 DPI, bounded for large pages.
+        scale = min(2.0, 8192 / max(points.width(), points.height()))
+        size = QSize(max(1, round(points.width() * scale)),
+                     max(1, round(points.height() * scale)))
+        rendered = document.render(page, size)
+        if rendered.isNull():
+            return rendered
+        image = QImage(rendered.size(), QImage.Format.Format_RGB32)
+        if image.isNull():
+            return image
+        image.fill(QColor('white'))
+        painter = QPainter(image)
+        painter.drawImage(0, 0, rendered)
+        painter.end()
+        return image
+    finally:
+        document.close()
+
+
 class DecodeSignals(QObject):
     done = Signal(int, int, QImage)
 
 
 class Decode(QRunnable):
 
-    def __init__(self, generation, index, path):
+    def __init__(self, generation, index, path, pdf_page=None):
         super().__init__()
         self.generation = generation
         self.index = index
         self.path = path
+        self.pdf_page = pdf_page
         self.signals = DecodeSignals()
 
     def run(self):
-        reader = QImageReader(str(self.path))
-        reader.setAutoTransform(True)
-        # Decode at native resolution; never set a screen-dependent scaled size.
-        self.signals.done.emit(self.generation, self.index, reader.read())
+        try:
+            if self.pdf_page is not None:
+                image = render_pdf_page(self.path, self.pdf_page)
+            else:
+                reader = QImageReader(str(self.path))
+                reader.setAutoTransform(True)
+                image = reader.read()
+        except Exception:
+            image = QImage()
+        self.signals.done.emit(self.generation, self.index, image)
 
 
 def scan_folder(root, formats, initial_image, cancelled):
@@ -105,9 +157,9 @@ def scan_folder(root, formats, initial_image, cancelled):
         for name in names:
             if cancelled.is_set():
                 return None
-            if Path(name).suffix.lower().lstrip('.') in formats:
+            if is_pdf(Path(name)) or Path(name).suffix.lower().lstrip('.') in formats:
                 files.append(Path(directory) / name)
-        if initial_image is not None and Path(directory) == root and initial_image not in files:
+        if initial_image is not None and Path(directory) == initial_image.parent and initial_image not in files:
             files.append(initial_image)
         if files:
             groups.append((Path(directory).relative_to(root), sorted(files, key=page_key)))
@@ -118,16 +170,33 @@ def scan_folder(root, formats, initial_image, cancelled):
     entries = []
     index = 0
     target = os.path.normcase(str(initial_image)) if initial_image is not None else None
-    for group, (folder, files) in enumerate(groups):
+    def add_group(name, items):
+        nonlocal index
+        if not items:
+            return
+        group = len(entries)
+        entries.append((name, len(pages)))
+        for local, (path, pdf_page) in enumerate(items, 1):
+            if cancelled.is_set():
+                return
+            if target is not None and os.path.normcase(str(path)) == target and pdf_page in (None, 0):
+                index = len(pages)
+            pages.append((path, group, local, len(items), pdf_page))
+
+    for folder, files in groups:
         if cancelled.is_set():
             return None
-        entries.append((str(folder) if folder.parts else '(Root folder)', len(pages)))
-        for i, f in enumerate(files):
+        add_group(str(folder) if folder.parts else '(Root folder)',
+                  [(f, None) for f in files if not is_pdf(f)])
+        for f in files:
             if cancelled.is_set():
                 return None
-            if target is not None and os.path.normcase(str(f)) == target:
-                index = len(pages)
-            pages.append((f, group, i + 1, len(files)))
+            if is_pdf(f):
+                count = pdf_page_count(f)
+                if count:
+                    add_group(str(f.relative_to(root)), [(f, n) for n in range(count)])
+    if cancelled.is_set():
+        return None
     return pages, entries, index
 
 
@@ -1282,7 +1351,7 @@ class Window(QMainWindow):
         form.addRow('Scope', scope)
         page = QSpinBox()
         form.addRow('Page', page)
-        _, _, local, total = self.pages[self.index]
+        _, _, local, total, _ = self.pages[self.index]
         start = self.index - local + 1
         def update_scope(i):
             page.setRange(1, total if i == 0 else len(self.pages))
@@ -1381,14 +1450,20 @@ class Window(QMainWindow):
         layout.addWidget(listing, 1)
         role = Qt.ItemDataRole.UserRole
         rows = []
-        for index, (path, group, local, total) in enumerate(self.pages):
+        for index, (path, group, local, total, pdf_page) in enumerate(self.pages):
+            if pdf_page not in (None, 0):
+                continue
             folder = self.folder_entries[group][0]
             item = QListWidgetItem(f'{path.name} — {folder} — #{index + 1}')
             item.setToolTip(f'{path}\nOverall page: {index + 1}')
             item.setData(role, index)
             listing.addItem(item)
             rows.append((item, group, path.name.casefold()))
-        listing.setCurrentRow(self.index)
+        current_path = self.pages[self.index][0]
+        for item, _, _ in rows:
+            if self.pages[item.data(role)][0] == current_path:
+                listing.setCurrentItem(item)
+                break
         footer = QHBoxLayout()
         count = QLabel()
         footer.addWidget(count)
@@ -1412,7 +1487,14 @@ class Window(QMainWindow):
             listing.setUpdatesEnabled(False)
             try:
                 for item, file_group, filename in rows:
-                    visible = (group == -1 or group == file_group) and query in filename
+                    # A physical folder includes PDFs stored directly inside it;
+                    # a virtual PDF folder matches only that document.
+                    matches_scope = group == -1 or group == file_group
+                    if not matches_scope:
+                        scope_page = self.pages[self.folder_entries[group][1]]
+                        file_path = self.pages[item.data(role)][0]
+                        matches_scope = scope_page[4] is None and file_path.parent == scope_page[0].parent
+                    visible = matches_scope and query in filename
                     item.setHidden(not visible)
                     if visible:
                         matches += 1
@@ -1509,7 +1591,7 @@ class Window(QMainWindow):
         self.gallery.unsetCursor()
         self.index = i
         self.skipped.clear()
-        path, group, local, total = self.pages[i]
+        path, group, local, total, pdf_page = self.pages[i]
         self.status.setText(path.name)
         self.current_count.setText(f'Page {local}/{total}')
         self.overall_count.setText(f'Overall {i + 1}/{len(self.pages)}')
@@ -1542,7 +1624,7 @@ class Window(QMainWindow):
             key = (self.generation, i)
             if i in self.cache or i in self.skipped or key in self.pending:
                 continue
-            job = Decode(self.generation, i, self.pages[i][0])
+            job = Decode(self.generation, i, self.pages[i][0], self.pages[i][4])
             job.signals.done.connect(self.decoded, Qt.ConnectionType.QueuedConnection)
             self.pending[key] = job
             self.pool.start(job)
@@ -1607,7 +1689,49 @@ class Window(QMainWindow):
             notice(self, 'Open in Explorer', 'The original file no longer exists.')
             return
         try:
-            subprocess.Popen(['explorer.exe', '/select,' + os.path.normpath(os.path.abspath(path))])
+            # Select the source file using its native Windows Shell item ID.
+            # Every virtual PDF page points to the same original document.
+            import ctypes
+            from ctypes import wintypes
+
+            shell = ctypes.windll.shell32
+            ole = ctypes.windll.ole32
+            parse = shell.SHParseDisplayName
+            parse.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p,
+                              ctypes.POINTER(ctypes.c_void_p), wintypes.DWORD,
+                              ctypes.POINTER(wintypes.DWORD)]
+            parse.restype = ctypes.c_long
+            select = shell.SHOpenFolderAndSelectItems
+            select.argtypes = [ctypes.c_void_p, wintypes.UINT,
+                               ctypes.c_void_p, wintypes.DWORD]
+            select.restype = ctypes.c_long
+            free = ole.CoTaskMemFree
+            free.argtypes = [ctypes.c_void_p]
+            free.restype = None
+            initialize = ole.CoInitializeEx
+            initialize.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+            initialize.restype = ctypes.c_long
+            uninitialize = ole.CoUninitialize
+            uninitialize.argtypes = []
+            uninitialize.restype = None
+
+            status = initialize(None, 2)
+            if status < 0 and status != -2147417850:  # RPC_E_CHANGED_MODE
+                raise OSError(f'COM initialization failed (0x{status & 0xffffffff:08X})')
+            pidl = ctypes.c_void_p()
+            try:
+                result = parse(os.path.normpath(os.path.abspath(path)), None,
+                               ctypes.byref(pidl), 0, None)
+                if result < 0 or not pidl.value:
+                    raise OSError(f'Could not resolve file (0x{result & 0xffffffff:08X})')
+                result = select(pidl, 0, None, 0)
+                if result < 0:
+                    raise OSError(f'Could not select file (0x{result & 0xffffffff:08X})')
+            finally:
+                if pidl.value:
+                    free(pidl)
+                if status >= 0:
+                    uninitialize()
         except OSError as exc:
             notice(self, 'Open in Explorer', f'Could not open Explorer: {exc}')
 
@@ -1630,7 +1754,7 @@ class Window(QMainWindow):
             self,
             'Save copy of current page',
             str(source),
-            f'Original image (*{source.suffix});;All files (*)'
+            f'Original file (*{source.suffix});;All files (*)'
         )
         if not destination:
             return
@@ -1661,7 +1785,7 @@ class Window(QMainWindow):
             if not url.isLocalFile():
                 continue
             path = url.toLocalFile()
-            if Path(path).is_file() and QImageReader(path).canRead():
+            if Path(path).is_file() and (is_pdf(Path(path)) or QImageReader(path).canRead()):
                 return path
         return None
 
@@ -1683,7 +1807,7 @@ class Window(QMainWindow):
 
     def open_image(self, path):
         image = Path(os.path.abspath(path))
-        if not image.is_file() or not QImageReader(str(image)).canRead():
+        if not image.is_file() or not (is_pdf(image) or QImageReader(str(image)).canRead()):
             notice(self, 'Open image', 'The selected file is not a readable image.')
             return
         self.load_folder(str(image.parent), add_recent=False, initial_image=image)
