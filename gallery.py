@@ -304,13 +304,60 @@ def render_pdf_page(path, page, password=None):
         document.close()
 
 
+MIB = 1024 * 1024
+MAX_CACHE = 512 * MIB
+
+
+def memory_budget():
+    if sys.platform == 'win32':
+        import ctypes
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [('length', ctypes.c_ulong), ('load', ctypes.c_ulong)] + [
+                (name, ctypes.c_ulonglong) for name in ('total', 'available', 'page_total',
+                'page_available', 'virtual_total', 'virtual_available', 'extended')]
+        try:
+            status = MemoryStatus()
+            status.length = ctypes.sizeof(status)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return min(MAX_CACHE, status.available // 10)
+        except (OSError, AttributeError):
+            pass
+    return 256 * MIB
+
+
+def decode_estimate(path, pdf_page, password):
+    # Header-only estimate; unknown sizes are not speculatively decoded.
+    if pdf_page is not None:
+        document = QPdfDocument(None)
+        try:
+            if password is not None:
+                document.setPassword(password)
+            if document.load(str(path)) != QPdfDocument.Error.None_:
+                return None
+            points = document.pagePointSize(pdf_page)
+            if min(points.width(), points.height()) <= 0:
+                return None
+            scale = min(300 / 72, 8192 / max(points.width(), points.height()))
+            return max(1, round(points.width()*scale)) * max(1, round(points.height()*scale)) * 12
+        finally:
+            document.close()
+    if is_psd(path) or path.suffix.lower() == '.apng':
+        with Image.open(path) as source:
+            w, h = source.size
+        return w * h * (32 if is_psd(path) else 16)
+    size = QImageReader(str(path)).size()
+    if size.isValid():
+        return size.width() * size.height() * 16
+    return None
+
+
 class DecodeSignals(QObject):
-    done = Signal(int, int, QImage, str)
+    done = Signal(int, int, QImage, str, bool)
 
 
 class Decode(QRunnable):
 
-    def __init__(self, generation, index, path, pdf_page=None, password=None):
+    def __init__(self, generation, index, path, pdf_page=None, password=None, allowance=None):
         super().__init__()
         self.generation = generation
         self.index = index
@@ -318,9 +365,23 @@ class Decode(QRunnable):
         self.pdf_page = pdf_page
         self.password = password
         self.signals = DecodeSignals()
+        self.cancelled = threading.Event()
+        self.allowance = allowance
 
     def run(self):
         reason = ''
+        if self.cancelled.is_set():
+            self.signals.done.emit(self.generation, self.index, QImage(), '', True)
+            return
+        if self.allowance is not None:
+            try:
+                estimate = decode_estimate(self.path, self.pdf_page, self.password)
+            except Exception:
+                estimate = None
+            if (self.cancelled.is_set() or estimate is None or
+                    estimate > min(self.allowance, memory_budget())):
+                self.signals.done.emit(self.generation, self.index, QImage(), '', True)
+                return
         try:
             if self.pdf_page is not None:
                 image = render_pdf_page(self.path, self.pdf_page, self.password)
@@ -340,8 +401,9 @@ class Decode(QRunnable):
         except Exception as exc:
             image = QImage()
             reason = str(exc)
-        self.signals.done.emit(self.generation, self.index, image,
-                               (reason or 'Unable to decode image or PDF page.') if image.isNull() else '')
+        cancelled = self.cancelled.is_set()
+        self.signals.done.emit(self.generation, self.index, QImage() if cancelled else image,
+                               (reason or 'Unable to decode image or PDF page.') if image.isNull() else '', cancelled)
 
 
 def scan_folder(root, formats, initial_image, cancelled, request_password):
@@ -393,21 +455,9 @@ def scan_folder(root, formats, initial_image, cancelled, request_password):
                 return None
             if is_pdf(f):
                 continue
-            try:
-                if is_video(f):
-                    with f.open('rb') as source:
-                        if not source.read(1):
-                            raise ValueError('Empty video file.')
-                elif is_psd(f) or f.suffix.lower() == '.apng':
-                    with Image.open(f):
-                        pass
-                else:
-                    reader = QImageReader(str(f))
-                    if not reader.canRead():
-                        raise ValueError(reader.errorString())
-                readable.append((f, None))
-            except Exception as exc:
-                issues[str(f)] = str(exc)
+            # Defer ordinary media validation until decoding/playback. Opening
+            # every file during discovery makes large collections I/O-bound.
+            readable.append((f, None))
         add_group(str(folder) if folder.parts else '(Root folder)', readable)
         for f in files:
             if cancelled.is_set():
@@ -1077,6 +1127,12 @@ class Window(QMainWindow):
         self.pending = {}
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(2)
+        self.cache_budget = memory_budget()
+        self.memory_timer = QTimer(self)
+        self.memory_timer.setInterval(5000)
+        self.memory_timer.timeout.connect(self.refresh_memory_budget)
+        self.memory_timer.start()
+        self.closing = False
         self.scan_cancel = None
         self.issues = {}
         self.pdf_passwords = {}
@@ -1560,6 +1616,10 @@ class Window(QMainWindow):
             self.sync_frame()
 
     def closeEvent(self, event):
+        self.closing = True
+        self.memory_timer.stop()
+        for job in self.pending.values():
+            job.cancelled.set()
         self.stop_animation()
         self.cancel_scan()
         # Save the ordinary window, not the temporary image-only geometry.
@@ -2287,45 +2347,95 @@ class Window(QMainWindow):
         if animation_candidate(path):
             self.start_animation(path)
 
+    def cache_usage(self):
+        # Count decoded cache and a conservative allowance for the displayed pixmap.
+        pix = self.gallery.pix
+        return sum(im.sizeInBytes() for im in self.cache.values()) + pix.width() * pix.height() * 4
+
+    def trim_cache(self):
+        while self.cache_usage() > self.cache_budget:
+            candidates = [i for i in self.cache if i != self.index]
+            if not candidates:
+                break
+            victim = max(candidates, key=lambda i: abs(i - self.index))
+            del self.cache[victim]
+            self.skipped.add(victim)
+
+    def refresh_memory_budget(self):
+        target = memory_budget()
+        previous = self.cache_budget
+        self.cache_budget = min(target, previous + 64 * MIB)
+        if self.cache_budget < previous:
+            for job in self.pending.values():
+                if job.allowance is not None and job.index != self.index:
+                    job.cancelled.set()
+        elif self.cache_budget > previous:
+            self.skipped.clear()
+        self.trim_cache()
+        self.schedule()
+
     def schedule(self):
-        wanted = [i for i in (
-            self.index,
-            self.index + 1,
-            self.index - 1,
-            self.index + 2,
-            self.index - 2
-        ) if 0 <= i < len(self.pages)]
+        if self.closing or self.scan_cancel is not None or not self.pages:
+            return
+        wanted = [i for i in (self.index, self.index + 1, self.index - 1,
+                              self.index + 2, self.index - 2) if 0 <= i < len(self.pages)]
+        for key, job in self.pending.items():
+            if key[0] != self.generation or key[1] not in wanted:
+                job.cancelled.set()
         for i in list(self.cache):
             if i not in wanted:
                 del self.cache[i]
-        # Keep at most two active jobs, prioritizing the requested page.
-        for i in wanted:
-            if len(self.pending) >= 2:
-                break
-            key = (self.generation, i)
-            if is_video(self.pages[i][0]) or i in self.cache or i in self.skipped or key in self.pending:
+        self.trim_cache()
+        current = self.index
+        key = (self.generation, current)
+        needs_current = not is_video(self.pages[current][0]) and current not in self.cache
+        if needs_current:
+            # Do not launch speculative work while a requested page is outstanding.
+            for k, job in self.pending.items():
+                if k != key:
+                    job.cancelled.set()
+            if key not in self.pending and len(self.pending) < 2:
+                self.start_decode(current, None)
+            return
+        # One speculative job at a time reserves the remaining budget; the other
+        # worker slot stays available for immediate navigation.
+        if self.pending:
+            return
+        allowance = self.cache_budget - self.cache_usage()
+        if allowance <= 0:
+            return
+        for i in wanted[1:]:
+            if is_video(self.pages[i][0]) or i in self.cache or i in self.skipped:
                 continue
-            job = Decode(self.generation, i, self.pages[i][0], self.pages[i][4],
-                         self.pdf_passwords.get(self.pages[i][0]))
-            job.signals.done.connect(self.decoded, Qt.ConnectionType.QueuedConnection)
-            self.pending[key] = job
-            self.pool.start(job)
+            self.start_decode(i, allowance)
+            break
 
-    @Slot(int, int, QImage, str)
-    def decoded(self, generation, i, image, reason):
-        self.pending.pop((generation, i), None)
-        if generation == self.generation and reason and 0 <= i < len(self.pages):
-            self.record_issue(self.pages[i][0], reason)
-        if generation == self.generation and abs(i - self.index) <= 2:
-            self.cache[i] = image
-            if i == self.index and not self.animation_durations:
-                self.gallery.load(self.pages[i][0], image)
-                self.update_resize_limits()
-            # Bound decoded image cache to 256 MiB, retaining current page.
-            while sum(im.sizeInBytes() for im in self.cache.values()) > 256 * 1024 * 1024 and len(self.cache) > 1:
-                victim = max((k for k in self.cache if k != self.index), key=lambda k: abs(k - self.index))
-                del self.cache[victim]
-                self.skipped.add(victim)
+    def start_decode(self, i, allowance):
+        job = Decode(self.generation, i, self.pages[i][0], self.pages[i][4],
+                     self.pdf_passwords.get(self.pages[i][0]), allowance)
+        job.signals.done.connect(self.decoded, Qt.ConnectionType.QueuedConnection)
+        self.pending[(self.generation, i)] = job
+        self.pool.start(job, 1 if allowance is None else 0)
+
+    @Slot(int, int, QImage, str, bool)
+    def decoded(self, generation, i, image, reason, cancelled):
+        job = self.pending.pop((generation, i), None)
+        if self.closing:
+            return
+        if generation == self.generation and 0 <= i < len(self.pages):
+            cancelled = cancelled or (job is not None and job.cancelled.is_set())
+            if cancelled:
+                if i != self.index:
+                    self.skipped.add(i)
+            else:
+                if reason:
+                    self.record_issue(self.pages[i][0], reason)
+                if abs(i - self.index) <= 2:
+                    self.cache[i] = image
+                    if i == self.index and not self.animation_durations:
+                        self.gallery.load(self.pages[i][0], image)
+                        self.update_resize_limits()
+                    self.trim_cache()
         self.schedule()
 
     def record_issue(self, path, reason):
@@ -2421,6 +2531,8 @@ class Window(QMainWindow):
     def close_folder(self):
         self.stop_animation()
         self.cancel_scan()
+        for job in self.pending.values():
+            job.cancelled.set()
         self.generation += 1
         self.parent_path = None
         self.pages = []
