@@ -832,7 +832,7 @@ class Window(QMainWindow):
         self.frame_layout.addWidget(root, 1)
         self.sync_frame()
         bar = self.title_bar.bar
-        opened = bar.addMenu('Open')
+        opened = bar.addMenu('File')
         self.open_action = opened.addAction('Open parent folder…', self.open_folder)
         self.close_action = opened.addAction('Close parent folder', self.close_folder)
         self.reopen_action = opened.addAction('Reopen last folder', self.reopen_last_folder)
