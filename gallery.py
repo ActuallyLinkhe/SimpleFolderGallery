@@ -4,6 +4,8 @@ from metadata import load_info, enrich, ROOT, REPO
 from pathlib import Path
 from collections import OrderedDict
 import struct
+import hashlib
+import base64
 from PIL import Image, ImageMath
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
 from PySide6.QtCore import QUrl, Qt, QEvent, QRect, QTimer, QPointF, QRectF, Signal, QObject, QRunnable, QThreadPool, Slot, QSettings, QSize, QPoint
@@ -223,20 +225,59 @@ class AnimationSession(QObject):
                 self.failed.emit(str(exc))
 
 
-def pdf_page_count(path):
+def password_key(path):
+    # Content identity lets renamed or moved copies reuse the same password.
+    digest = hashlib.sha256()
+    with path.open('rb') as source:
+        for block in iter(lambda: source.read(1024 * 1024), b''):
+            digest.update(block)
+    return 'pdfPasswords/' + digest.hexdigest()
+
+
+def protect_password(data, decrypt=False):
+    # DPAPI uses the current Windows account; never fall back to plaintext.
+    if sys.platform != 'win32':
+        raise OSError('Persistent password storage requires Windows DPAPI.')
+    import ctypes
+    from ctypes import wintypes
+    class Blob(ctypes.Structure):
+        _fields_ = [('cbData', wintypes.DWORD), ('pbData', ctypes.POINTER(ctypes.c_ubyte))]
+    buffer = ctypes.create_string_buffer(data)
+    source = Blob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_ubyte)))
+    output = Blob()
+    crypt = ctypes.WinDLL('crypt32', use_last_error=True)
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
+    function = crypt.CryptUnprotectData if decrypt else crypt.CryptProtectData
+    function.argtypes = [ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.c_void_p,
+                         ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(Blob)]
+    function.restype = wintypes.BOOL
+    if not function(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(output)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ctypes.string_at(output.pbData, output.cbData)
+    finally:
+        kernel.LocalFree(output.pbData)
+
+
+def pdf_page_count(path, password=None):
     document = QPdfDocument(None)
     try:
-        if document.load(str(path)) != QPdfDocument.Error.None_:
-            return 0
-        return document.pageCount()
+        if password is not None:
+            document.setPassword(password)
+        error = document.load(str(path))
+        return document.pageCount() if error == QPdfDocument.Error.None_ else 0, error
     finally:
         document.close()
 
 
-def render_pdf_page(path, page):
+def render_pdf_page(path, page, password=None):
     # Each worker owns its document; never share a Qt PDF object across threads.
     document = QPdfDocument(None)
     try:
+        if password is not None:
+            document.setPassword(password)
         if document.load(str(path)) != QPdfDocument.Error.None_:
             return QImage()
         if not 0 <= page < document.pageCount():
@@ -264,23 +305,25 @@ def render_pdf_page(path, page):
 
 
 class DecodeSignals(QObject):
-    done = Signal(int, int, QImage)
+    done = Signal(int, int, QImage, str)
 
 
 class Decode(QRunnable):
 
-    def __init__(self, generation, index, path, pdf_page=None):
+    def __init__(self, generation, index, path, pdf_page=None, password=None):
         super().__init__()
         self.generation = generation
         self.index = index
         self.path = path
         self.pdf_page = pdf_page
+        self.password = password
         self.signals = DecodeSignals()
 
     def run(self):
+        reason = ''
         try:
             if self.pdf_page is not None:
-                image = render_pdf_page(self.path, self.pdf_page)
+                image = render_pdf_page(self.path, self.pdf_page, self.password)
             elif self.path.suffix.lower() == '.apng':
                 with Image.open(self.path) as source:
                     rgba = source.convert('RGBA')
@@ -292,15 +335,23 @@ class Decode(QRunnable):
                 reader = QImageReader(str(self.path))
                 reader.setAutoTransform(True)
                 image = reader.read()
-        except Exception:
+                if image.isNull():
+                    reason = reader.errorString()
+        except Exception as exc:
             image = QImage()
-        self.signals.done.emit(self.generation, self.index, image)
+            reason = str(exc)
+        self.signals.done.emit(self.generation, self.index, image,
+                               (reason or 'Unable to decode image or PDF page.') if image.isNull() else '')
 
 
-def scan_folder(root, formats, initial_image, cancelled):
+def scan_folder(root, formats, initial_image, cancelled, request_password):
     # Runs off the UI thread; only return plain page data, never Qt widgets.
     groups = []
-    for directory, _, names in os.walk(root):
+    issues = {}
+    passwords = {}
+    def walk_error(exc):
+        issues[str(exc.filename or root)] = str(exc)
+    for directory, _, names in os.walk(root, onerror=walk_error):
         if cancelled.is_set():
             return None
         files = []
@@ -336,18 +387,59 @@ def scan_folder(root, formats, initial_image, cancelled):
     for folder, files in groups:
         if cancelled.is_set():
             return None
-        add_group(str(folder) if folder.parts else '(Root folder)',
-                  [(f, None) for f in files if not is_pdf(f)])
+        readable = []
         for f in files:
             if cancelled.is_set():
                 return None
             if is_pdf(f):
-                count = pdf_page_count(f)
-                if count:
-                    add_group(str(f.relative_to(root)), [(f, n) for n in range(count)])
+                continue
+            try:
+                if is_video(f):
+                    with f.open('rb') as source:
+                        if not source.read(1):
+                            raise ValueError('Empty video file.')
+                elif is_psd(f) or f.suffix.lower() == '.apng':
+                    with Image.open(f):
+                        pass
+                else:
+                    reader = QImageReader(str(f))
+                    if not reader.canRead():
+                        raise ValueError(reader.errorString())
+                readable.append((f, None))
+            except Exception as exc:
+                issues[str(f)] = str(exc)
+        add_group(str(folder) if folder.parts else '(Root folder)', readable)
+        for f in files:
+            if cancelled.is_set():
+                return None
+            if is_pdf(f):
+                try:
+                    count, error = pdf_page_count(f)
+                    if error == QPdfDocument.Error.IncorrectPassword:
+                        key = password_key(f)
+                        previous = None
+                        while not cancelled.is_set():
+                            password = request_password(f, key, previous)
+                            if password is None:
+                                issues[str(f)] = 'Password-protected PDF skipped.'
+                                break
+                            count, error = pdf_page_count(f, password)
+                            if error == QPdfDocument.Error.None_ and count:
+                                passwords[f] = password
+                                request_password(f, key, ('validated', password))
+                                break
+                            if error != QPdfDocument.Error.IncorrectPassword:
+                                break
+                            previous = 'incorrect'
+                    if count:
+                        add_group(str(f.relative_to(root)), [(f, n) for n in range(count)])
+                    elif str(f) not in issues:
+                        issues[str(f)] = 'PDF: ' + error.name if error != QPdfDocument.Error.None_ else 'PDF contains no pages.'
+                except Exception as exc:
+                    issues[str(f)] = str(exc)
     if cancelled.is_set():
         return None
-    return pages, entries, index
+    return pages, entries, index, issues, passwords
 
 
 class Gallery(QWidget):
@@ -969,6 +1061,7 @@ class BindCapture(StyledDialog):
 
 class Window(QMainWindow):
     scan_finished = Signal(int, object)
+    password_requested = Signal(int, object)
 
     def __init__(self, launch_image=None):
         super().__init__()
@@ -985,6 +1078,9 @@ class Window(QMainWindow):
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(2)
         self.scan_cancel = None
+        self.issues = {}
+        self.pdf_passwords = {}
+        self.password_requested.connect(self.handle_password_request, Qt.ConnectionType.QueuedConnection)
         self.scan_finished.connect(self.folder_scanned, Qt.ConnectionType.QueuedConnection)
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
         self.setAcceptDrops(True)
@@ -1179,6 +1275,8 @@ class Window(QMainWindow):
         self.files_action.setEnabled(False)
         self.jump_action = view.addAction('Jump to…', self.jump)
         self.jump_action.setEnabled(False)
+        self.issues_action = view.addAction('Unreadable files…', self.show_issues)
+        self.issues_action.setEnabled(False)
         view.addSeparator()
         self.fullscreen_action = view.addAction('Toggle fullscreen\tSpacebar/Enter', self.toggle_fullscreen)
         self.fixed_action = view.addAction('Toggle fixed image', self.toggle_fixed)
@@ -1194,6 +1292,7 @@ class Window(QMainWindow):
         reload.setChecked(self.settings.value('reload', False, type=bool))
         reload.toggled.connect(lambda v: self.settings.setValue('reload', v))
         self.keybinds_action = settings.addAction('Keybinds…', self.keybinds)
+        settings.addAction('Clear saved PDF passwords…', self.clear_pdf_passwords)
         settings.addSeparator()
         self.save_copy_action = settings.addAction('Save copy of current page…', self.save_page_copy)
         self.save_copy_action.setEnabled(False)
@@ -1938,6 +2037,8 @@ class Window(QMainWindow):
         if self.sender() is self.animation:
             self.stop_animation()
             self.status.setToolTip('Animation decoding failed: ' + message)
+            if self.pages:
+                self.record_issue(self.pages[self.index][0], 'Animation decoding failed: ' + message)
 
     def request_animation_frame(self, index):
         if not self.animation_durations:
@@ -2132,6 +2233,8 @@ class Window(QMainWindow):
             self.gallery.error = 'Video playback failed: ' + message
             self.gallery.invalidate()
             self.status.setToolTip(message)
+            if self.pages:
+                self.record_issue(self.pages[self.index][0], message or "Video playback failed.")
 
     def change_zoom(self, v):
         self.size.setText(f'{v}%')
@@ -2202,14 +2305,17 @@ class Window(QMainWindow):
             key = (self.generation, i)
             if is_video(self.pages[i][0]) or i in self.cache or i in self.skipped or key in self.pending:
                 continue
-            job = Decode(self.generation, i, self.pages[i][0], self.pages[i][4])
+            job = Decode(self.generation, i, self.pages[i][0], self.pages[i][4],
+                         self.pdf_passwords.get(self.pages[i][0]))
             job.signals.done.connect(self.decoded, Qt.ConnectionType.QueuedConnection)
             self.pending[key] = job
             self.pool.start(job)
 
-    @Slot(int, int, QImage)
-    def decoded(self, generation, i, image):
+    @Slot(int, int, QImage, str)
+    def decoded(self, generation, i, image, reason):
         self.pending.pop((generation, i), None)
+        if generation == self.generation and reason and 0 <= i < len(self.pages):
+            self.record_issue(self.pages[i][0], reason)
         if generation == self.generation and abs(i - self.index) <= 2:
             self.cache[i] = image
             if i == self.index and not self.animation_durations:
@@ -2221,6 +2327,90 @@ class Window(QMainWindow):
                 del self.cache[victim]
                 self.skipped.add(victim)
         self.schedule()
+
+    def record_issue(self, path, reason):
+        self.issues[str(path)] = reason
+        self.issues_action.setText(f'Unreadable files… ({len(self.issues)})')
+        self.issues_action.setEnabled(True)
+
+    def show_issues(self):
+        dialog = StyledDialog(self, 'Unreadable files')
+        dialog.resize(650, 350)
+        layout = QVBoxLayout(dialog.body)
+        layout.addWidget(QLabel(f'{len(self.issues)} file(s) or folders could not be fully loaded.'))
+        items = QListWidget()
+        for path, reason in self.issues.items():
+            item = QListWidgetItem(path + '\n' + reason)
+            item.setToolTip(path + '\n' + reason)
+            items.addItem(item)
+        layout.addWidget(items)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
+        buttons.accepted.connect(dialog.accept)
+        layout.addWidget(buttons)
+        dialog.exec()
+
+    def clear_pdf_passwords(self):
+        dialog = StyledDialog(self, 'Clear saved PDF passwords')
+        layout = QVBoxLayout(dialog.body)
+        layout.addWidget(QLabel('Remove all permanently saved PDF passwords?'))
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Yes | QDialogButtonBox.StandardButton.No)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.settings.remove('pdfPasswords')
+            self.settings.sync()
+
+    @Slot(int, object)
+    def handle_password_request(self, generation, request):
+        try:
+            if generation != self.generation or self.scan_cancel is None or self.scan_cancel.is_set():
+                return
+            path, key, previous = request['path'], request['key'], request['previous']
+            if isinstance(previous, tuple):
+                try:
+                    encrypted = protect_password(previous[1].encode('utf-8'))
+                    self.settings.setValue(key, base64.b64encode(encrypted).decode('ascii'))
+                    self.settings.sync()
+                    if self.settings.status() != QSettings.Status.NoError:
+                        raise OSError('Unable to save settings.')
+                except Exception:
+                    notice(self, 'PDF password', 'Password accepted, but permanent encrypted storage failed. It will be remembered for this gallery only.')
+                return
+            if previous is None:
+                saved = self.settings.value(key, '', type=str)
+                if saved:
+                    try:
+                        request['password'] = protect_password(base64.b64decode(saved), True).decode('utf-8')
+                        return
+                    except Exception:
+                        self.settings.remove(key)
+            else:
+                self.settings.remove(key)
+            dialog = StyledDialog(self, 'PDF password required')
+            dialog.resize(450, 160)
+            layout = QVBoxLayout(dialog.body)
+            label = QLabel(('Incorrect password. Try again.\n' if previous else '') + str(path))
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
+            layout.addWidget(label)
+            field = QLineEdit()
+            field.setEchoMode(QLineEdit.EchoMode.Password)
+            layout.addWidget(field)
+            layout.addWidget(QLabel('Successful passwords are saved encrypted locally.'))
+            buttons = QDialogButtonBox()
+            unlock = buttons.addButton('Unlock', QDialogButtonBox.ButtonRole.AcceptRole)
+            buttons.addButton('Skip', QDialogButtonBox.ButtonRole.RejectRole)
+            buttons.accepted.connect(dialog.accept)
+            buttons.rejected.connect(dialog.reject)
+            field.returnPressed.connect(dialog.accept)
+            unlock.setDefault(True)
+            layout.addWidget(buttons)
+            field.setFocus()
+            if dialog.exec() == QDialog.DialogCode.Accepted:
+                request['password'] = field.text()
+        finally:
+            request['done'].set()
 
     def cancel_scan(self):
         # Cancellation is cooperative; the worker checks this event while scanning.
@@ -2238,6 +2428,10 @@ class Window(QMainWindow):
         self.index = 0
         self.cache.clear()
         self.skipped.clear()
+        self.issues.clear()
+        self.pdf_passwords.clear()
+        self.issues_action.setText('Unreadable files…')
+        self.issues_action.setEnabled(False)
         self.gallery.has_pages = False
         self.gallery.has_parent = False
         self.gallery.pix = QPixmap()
@@ -2419,9 +2613,16 @@ class Window(QMainWindow):
         cancelled = threading.Event()
         self.scan_cancel = cancelled
         formats = {bytes(x).decode().lower() for x in QImageReader.supportedImageFormats()}
+        def request_password(pdf, key, previous):
+            request = dict(path=pdf, key=key, previous=previous, password=None, done=threading.Event())
+            self.password_requested.emit(generation, request)
+            while not request['done'].wait(0.1):
+                if cancelled.is_set():
+                    return None
+            return request['password'] if not cancelled.is_set() else None
         def worker():
             try:
-                result = scan_folder(Path(path), formats, initial_image, cancelled)
+                result = scan_folder(Path(path), formats, initial_image, cancelled, request_password)
             except Exception as exc:
                 result = str(exc)
             if not cancelled.is_set():
@@ -2445,7 +2646,9 @@ class Window(QMainWindow):
             return
         if result is None:
             return
-        self.pages, self.folder_entries, index = result
+        self.pages, self.folder_entries, index, issues, self.pdf_passwords = result
+        for path, reason in issues.items():
+            self.record_issue(path, reason)
         self.gallery.has_pages = bool(self.pages)
         self.folder_menu.setEnabled(bool(self.pages))
         self.files_action.setEnabled(bool(self.pages))
@@ -2462,6 +2665,8 @@ class Window(QMainWindow):
             self.gallery.invalidate()
             self.clear_status()
             self.update_resize_limits()
+        if issues:
+            self.show_issues()
 
 if __name__ == '__main__':
     app = QApplication(sys.argv)
