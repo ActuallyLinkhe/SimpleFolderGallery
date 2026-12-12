@@ -8,7 +8,7 @@ import hashlib
 import base64
 from PIL import Image, ImageMath
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
-from PySide6.QtCore import QUrl, Qt, QEvent, QRect, QTimer, QPointF, QRectF, Signal, QObject, QRunnable, QThreadPool, Slot, QSettings, QSize, QPoint
+from PySide6.QtCore import QUrl, Qt, QEvent, QRect, QTimer, QPointF, QRectF, Signal, QObject, Slot, QSettings, QSize, QPoint
 from PySide6.QtGui import QPainter, QColor, QImageReader, QPixmap, QCursor, QImage, QKeySequence, QPalette, QPen, QShortcut, QIcon
 from PySide6.QtPdf import QPdfDocument
 from PySide6.QtWidgets import (
@@ -272,36 +272,65 @@ def pdf_page_count(path, password=None):
         document.close()
 
 
-def render_pdf_page(path, page, password=None):
-    # Each worker owns its document; never share a Qt PDF object across threads.
-    document = QPdfDocument(None)
-    try:
-        if password is not None:
-            document.setPassword(password)
-        if document.load(str(path)) != QPdfDocument.Error.None_:
-            return QImage()
-        if not 0 <= page < document.pageCount():
-            return QImage()
-        points = document.pagePointSize(page)
-        if points.width() <= 0 or points.height() <= 0:
-            return QImage()
-        # PDF points are 1/72 inch. Render at 300 DPI, bounded for large pages.
-        scale = min(300 / 72, 8192 / max(points.width(), points.height()))
-        size = QSize(max(1, round(points.width() * scale)),
-                     max(1, round(points.height() * scale)))
-        rendered = document.render(page, size)
-        if rendered.isNull():
-            return rendered
-        image = QImage(rendered.size(), QImage.Format.Format_RGB32)
-        if image.isNull():
-            return image
-        image.fill(QColor('white'))
-        painter = QPainter(image)
-        painter.drawImage(0, 0, rendered)
-        painter.end()
+class PdfDocumentCache:
+    """One document, owned and closed exclusively by its decoding thread."""
+    def __init__(self):
+        self.document = None
+        self.key = None
+
+    def clear(self):
+        if self.document is not None:
+            self.document.close()
+            self.document = None
+        self.key = None
+
+    def get(self, path, password, generation):
+        stat = path.stat()
+        key = (generation, path, password, stat.st_size, stat.st_mtime_ns,
+               stat.st_ctime_ns)
+        if self.key == key and self.document is not None:
+            return self.document
+        self.clear()
+        document = QPdfDocument(None)
+        try:
+            if password is not None:
+                document.setPassword(password)
+            if document.load(str(path)) != QPdfDocument.Error.None_:
+                return None
+            self.document = document
+            self.key = key
+            return document
+        finally:
+            if self.document is not document:
+                document.close()
+
+
+def pdf_render_size(document, page):
+    if not 0 <= page < document.pageCount():
+        return None
+    points = document.pagePointSize(page)
+    if min(points.width(), points.height()) <= 0:
+        return None
+    scale = min(300 / 72, 8192 / max(points.width(), points.height()))
+    return QSize(max(1, round(points.width() * scale)),
+                 max(1, round(points.height() * scale)))
+
+
+def render_pdf_page(document, page):
+    size = pdf_render_size(document, page)
+    if size is None:
+        return QImage()
+    rendered = document.render(page, size)
+    if rendered.isNull():
+        return rendered
+    image = QImage(rendered.size(), QImage.Format.Format_RGB32)
+    if image.isNull():
         return image
-    finally:
-        document.close()
+    image.fill(QColor('white'))
+    painter = QPainter(image)
+    painter.drawImage(0, 0, rendered)
+    painter.end()
+    return image
 
 
 MIB = 1024 * 1024
@@ -325,22 +354,11 @@ def memory_budget():
     return 256 * MIB
 
 
-def decode_estimate(path, pdf_page, password):
+def decode_estimate(path, pdf_page, document=None):
     # Header-only estimate; unknown sizes are not speculatively decoded.
     if pdf_page is not None:
-        document = QPdfDocument(None)
-        try:
-            if password is not None:
-                document.setPassword(password)
-            if document.load(str(path)) != QPdfDocument.Error.None_:
-                return None
-            points = document.pagePointSize(pdf_page)
-            if min(points.width(), points.height()) <= 0:
-                return None
-            scale = min(300 / 72, 8192 / max(points.width(), points.height()))
-            return max(1, round(points.width()*scale)) * max(1, round(points.height()*scale)) * 12
-        finally:
-            document.close()
+        size = pdf_render_size(document, pdf_page) if document is not None else None
+        return size.width() * size.height() * 12 if size is not None else None
     if is_psd(path) or path.suffix.lower() == '.apng':
         with Image.open(path) as source:
             w, h = source.size
@@ -355,10 +373,9 @@ class DecodeSignals(QObject):
     done = Signal(int, int, QImage, str, bool)
 
 
-class Decode(QRunnable):
+class Decode:
 
     def __init__(self, generation, index, path, pdf_page=None, password=None, allowance=None):
-        super().__init__()
         self.generation = generation
         self.index = index
         self.path = path
@@ -368,23 +385,35 @@ class Decode(QRunnable):
         self.cancelled = threading.Event()
         self.allowance = allowance
 
-    def run(self):
+    def run(self, pdf_cache):
         reason = ''
         if self.cancelled.is_set():
             self.signals.done.emit(self.generation, self.index, QImage(), '', True)
             return
+        document = None
+        if self.pdf_page is not None:
+            try:
+                document = pdf_cache.get(self.path, self.password, self.generation)
+            except Exception as exc:
+                reason = str(exc)
+        else:
+            pdf_cache.clear()
         if self.allowance is not None:
             try:
-                estimate = decode_estimate(self.path, self.pdf_page, self.password)
+                estimate = decode_estimate(self.path, self.pdf_page, document)
             except Exception:
                 estimate = None
             if (self.cancelled.is_set() or estimate is None or
                     estimate > min(self.allowance, memory_budget())):
+                pdf_cache.clear()
                 self.signals.done.emit(self.generation, self.index, QImage(), '', True)
                 return
+        if self.cancelled.is_set():
+            self.signals.done.emit(self.generation, self.index, QImage(), '', True)
+            return
         try:
             if self.pdf_page is not None:
-                image = render_pdf_page(self.path, self.pdf_page, self.password)
+                image = render_pdf_page(document, self.pdf_page) if document is not None else QImage()
             elif self.path.suffix.lower() == '.apng':
                 with Image.open(self.path) as source:
                     rgba = source.convert('RGBA')
@@ -402,8 +431,75 @@ class Decode(QRunnable):
             image = QImage()
             reason = str(exc)
         cancelled = self.cancelled.is_set()
+        if cancelled or memory_budget() < 128 * MIB:
+            pdf_cache.clear()
         self.signals.done.emit(self.generation, self.index, QImage() if cancelled else image,
                                (reason or 'Unable to decode image or PDF page.') if image.isNull() else '', cancelled)
+
+
+class DecodePool:
+    """Two persistent workers with bounded, thread-owned PDF document caches."""
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.jobs = []
+        self.epoch = 0
+        self.stopping = False
+        self.threads = [threading.Thread(target=self.worker, name=f'GalleryDecode-{i}')
+                        for i in range(2)]
+        self.started = False
+
+    def start(self, job, priority=0):
+        with self.condition:
+            if self.stopping:
+                return
+            if not self.started:
+                self.started = True
+                for thread in self.threads:
+                    thread.start()
+            self.jobs.append((priority, job))
+            self.condition.notify_all()
+
+    def invalidate(self):
+        with self.condition:
+            self.epoch += 1
+            self.condition.notify_all()
+
+    def worker(self):
+        cache = PdfDocumentCache()
+        epoch = -1
+        try:
+            while True:
+                with self.condition:
+                    if not self.jobs and not self.stopping and epoch == self.epoch:
+                        self.condition.wait(timeout=10)
+                    if self.stopping:
+                        break
+                    reset = epoch != self.epoch or not self.jobs
+                    epoch = self.epoch
+                    job = None
+                    if self.jobs:
+                        index = max(range(len(self.jobs)), key=lambda i: self.jobs[i][0])
+                        _, job = self.jobs.pop(index)
+                if reset:
+                    cache.clear()
+                if job is not None:
+                    try:
+                        job.run(cache)
+                    except Exception as exc:
+                        cache.clear()
+                        job.signals.done.emit(job.generation, job.index, QImage(),
+                                              str(exc), job.cancelled.is_set())
+        finally:
+            cache.clear()
+
+    def shutdown(self):
+        with self.condition:
+            self.stopping = True
+            self.jobs.clear()
+            self.condition.notify_all()
+        if self.started:
+            for thread in self.threads:
+                thread.join()
 
 
 def scan_folder(root, formats, initial_image, cancelled, request_password):
@@ -1125,8 +1221,7 @@ class Window(QMainWindow):
         self.cache = OrderedDict()
         self.skipped = set()
         self.pending = {}
-        self.pool = QThreadPool(self)
-        self.pool.setMaxThreadCount(2)
+        self.pool = DecodePool()
         self.cache_budget = memory_budget()
         self.memory_timer = QTimer(self)
         self.memory_timer.setInterval(5000)
@@ -2366,6 +2461,7 @@ class Window(QMainWindow):
         previous = self.cache_budget
         self.cache_budget = min(target, previous + 64 * MIB)
         if self.cache_budget < previous:
+            self.pool.invalidate()
             for job in self.pending.values():
                 if job.allowance is not None and job.index != self.index:
                     job.cancelled.set()
@@ -2534,6 +2630,7 @@ class Window(QMainWindow):
         for job in self.pending.values():
             job.cancelled.set()
         self.generation += 1
+        self.pool.invalidate()
         self.parent_path = None
         self.pages = []
         self.folder_entries = []
@@ -2803,4 +2900,8 @@ if __name__ == '__main__':
     app.setPalette(palette)
     window = Window(sys.argv[1] if len(sys.argv) > 1 else None)
     window.show()
-    sys.exit(app.exec())
+    try:
+        exit_code = app.exec()
+    finally:
+        window.pool.shutdown()
+    sys.exit(exit_code)
