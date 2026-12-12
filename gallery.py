@@ -856,6 +856,8 @@ class Window(QMainWindow):
         self.status = QLabel('')
         self.current_count = QLabel('')
         self.overall_count = QLabel('')
+        self.current_count.setContentsMargins(0, 0, 10, 0)
+        self.overall_count.setContentsMargins(0, 0, 10, 0)
         bottom.addWidget(self.status, 1)
         bottom.addWidget(self.current_count)
         bottom.addWidget(self.overall_count)
@@ -1592,7 +1594,7 @@ class Window(QMainWindow):
         self.index = i
         self.skipped.clear()
         path, group, local, total, pdf_page = self.pages[i]
-        self.status.setText(path.name)
+        self.status.setText(f'{path.name} - {path.parent.name}' if path.parent.name else path.name)
         self.current_count.setText(f'Page {local}/{total}')
         self.overall_count.setText(f'Overall {i + 1}/{len(self.pages)}')
         self.update_bottom_items()
