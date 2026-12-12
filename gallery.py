@@ -1,4 +1,5 @@
-import os, re, sys, shutil, math, html, threading
+import os, re, sys, shutil, math, html, threading, bisect
+from contextlib import ExitStack
 from metadata import load_info, enrich, ROOT, REPO
 from pathlib import Path
 from collections import OrderedDict
@@ -65,7 +66,7 @@ KEY_NAMES = {
 }
 EMPTY_TEXT = 'Choose the parent folder to start reading.\nDouble click to open a parent folder.'
 
-DEFAULTS = {'zoom': 'Ctrl', 'pan': 'Middle mouse button', 'vertical': 'Shift', 'horizontal': 'Alt'}
+DEFAULTS = {'zoom': 'Ctrl', 'pan': 'Middle mouse button', 'vertical': 'Shift', 'horizontal': 'Alt', 'play': 'Key:75', 'prev_frame': 'Key:74', 'next_frame': 'Key:76'}
 
 
 def binding_name(value):
@@ -94,6 +95,85 @@ def render_psd(path):
         # Copy the buffer so Qt owns the pixels after this worker returns.
         return QImage(pixels, width, height, width * 4,
                       QImage.Format.Format_RGBA8888).copy()
+
+
+ANIMATION_EXTENSIONS = {'.gif', '.webp', '.png', '.apng'}
+
+
+def animation_candidate(path):
+    return path.suffix.lower() in ANIMATION_EXTENSIONS
+
+
+class AnimationSession(QObject):
+    ready = Signal(object, object)
+    frame = Signal(int, int, QImage)
+    failed = Signal(str)
+
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+        self.condition = threading.Condition()
+        self.cancelled = False
+        self.request = None
+
+    def start(self):
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def stop(self):
+        with self.condition:
+            self.cancelled = True
+            self.condition.notify_all()
+
+    def seek(self, serial, index):
+        with self.condition:
+            self.request = (serial, index)
+            self.condition.notify_all()
+
+    def run(self):
+        try:
+            with ExitStack() as stack:
+                source = stack.enter_context(Image.open(self.path))
+                first = int(bool(source.info.get('default_image', False)))
+                count = getattr(source, 'n_frames', 1)
+                if count - first < 2:
+                    self.ready.emit([], [])
+                    return
+                durations = []
+                for index in range(first, count):
+                    if self.cancelled:
+                        return
+                    source.seek(index)
+                    durations.append(max(10, int(source.info.get('duration', 100) or 100)))
+                starts = [0]
+                for duration in durations:
+                    starts.append(starts[-1] + duration)
+                if self.cancelled:
+                    return
+                # Start playback with a fresh decoder, independent of the timing scan.
+                stack.close()
+                source = stack.enter_context(Image.open(self.path))
+                self.ready.emit(durations, starts)
+                while True:
+                    with self.condition:
+                        self.condition.wait_for(lambda: self.cancelled or self.request is not None)
+                        if self.cancelled:
+                            return
+                        serial, index = self.request
+                        self.request = None
+                    target = index + first
+                    # Reopen for backward seeks instead of relying on decoder rewind state.
+                    if target < source.tell():
+                        stack.close()
+                        source = stack.enter_context(Image.open(self.path))
+                    source.seek(target)
+                    rgba = source.convert('RGBA')
+                    w, h = rgba.size
+                    image = QImage(rgba.tobytes(), w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
+                    if not self.cancelled:
+                        self.frame.emit(serial, index, image)
+        except Exception as exc:
+            if not self.cancelled:
+                self.failed.emit(str(exc))
 
 
 def pdf_page_count(path):
@@ -154,6 +234,11 @@ class Decode(QRunnable):
         try:
             if self.pdf_page is not None:
                 image = render_pdf_page(self.path, self.pdf_page)
+            elif self.path.suffix.lower() == '.apng':
+                with Image.open(self.path) as source:
+                    rgba = source.convert('RGBA')
+                    w, h = rgba.size
+                    image = QImage(rgba.tobytes(), w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
             elif is_psd(self.path):
                 image = render_psd(self.path)
             else:
@@ -175,7 +260,7 @@ def scan_folder(root, formats, initial_image, cancelled):
         for name in names:
             if cancelled.is_set():
                 return None
-            if is_pdf(Path(name)) or is_psd(Path(name)) or Path(name).suffix.lower().lstrip('.') in formats:
+            if is_pdf(Path(name)) or is_psd(Path(name)) or Path(name).suffix.lower() == '.apng' or Path(name).suffix.lower().lstrip('.') in formats:
                 files.append(Path(directory) / name)
         if initial_image is not None and Path(directory) == initial_image.parent and initial_image not in files:
             files.append(initial_image)
@@ -742,6 +827,9 @@ class AboutDialog(StyledDialog):
         self.version_label = label('')
         label('Contributors:')
         self.people = label('')
+        notices = QPushButton('Third-party icon license')
+        notices.clicked.connect(self.show_icon_license)
+        layout.addWidget(notices)
         self.updated.connect(self.render)
         info = load_info()
         self.render(info)
@@ -753,6 +841,14 @@ class AboutDialog(StyledDialog):
                 except RuntimeError:
                     pass
             threading.Thread(target=worker, daemon=True).start()
+
+    def show_icon_license(self):
+        path = ROOT / 'assets' / 'icons' / 'LICENSE'
+        try:
+            notice = path.read_text(encoding='utf-8')
+        except OSError:
+            notice = 'Icon license file unavailable.'
+        QMessageBox.information(self, 'Lucide icon license', notice)
 
     def render(self, info):
         commit = info['commit'][:7]
@@ -866,6 +962,53 @@ class Window(QMainWindow):
         self.gallery = Gallery()
         self.gallery.bindings = self.bindings
         layout.addWidget(self.gallery, 1)
+        self.animation = None
+        self.animation_durations = []
+        self.animation_starts = []
+        self.animation_index = 0
+        self.animation_serial = 0
+        self.animation_waiting = False
+        self.animation_playing = False
+        self.animation_timer = QTimer(self)
+        self.animation_timer.setSingleShot(True)
+        self.animation_timer.timeout.connect(self.animation_tick)
+        self.playback_bar = QWidget(root)
+        playback = QHBoxLayout(self.playback_bar)
+        playback.setContentsMargins(0, 0, 0, 0)
+        self.play_button = QPushButton()
+        self.restart_button = QPushButton()
+        self.restart_button.setIcon(self.playback_icon("restart"))
+        self.restart_button.setToolTip('Restart')
+        self.restart_button.setAccessibleName('Restart')
+        self.timeline = QSlider(Qt.Orientation.Horizontal)
+        self.time_label = QLabel('0:00 / 0:00')
+        self.loop_button = QPushButton()
+        self.loop_button.setToolTip('Loop playback')
+        self.loop_button.setAccessibleName('Loop playback')
+        self.update_play_button()
+        for button in (self.play_button, self.restart_button, self.loop_button):
+            button.setIconSize(QSize(18, 18))
+            button.setFixedWidth(30)
+        # Keep the native Fusion button geometry identical in both loop states.
+        button_height = self.play_button.sizeHint().height()
+        for button in (self.play_button, self.restart_button, self.loop_button):
+            button.setFixedHeight(button_height)
+        self.loop_button.setCheckable(True)
+        self.loop_button.toggled.connect(self.update_loop_icon)
+        self.loop_button.setChecked(True)
+        for widget in (self.play_button, self.restart_button, self.timeline, self.time_label, self.loop_button):
+            playback.addWidget(widget)
+            widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.playback_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        layout.addWidget(self.playback_bar)
+        self.playback_bar.hide()
+        self.play_button.clicked.connect(self.toggle_animation)
+        self.restart_button.clicked.connect(lambda: self.request_animation_frame(0))
+        self.timeline.valueChanged.connect(self.seek_animation)
+        self.timeline.sliderPressed.connect(self.animation_timer.stop)
+        self.timeline.sliderReleased.connect(self.resume_animation_timer)
+        self.animation_shortcuts = []
+        self.refresh_animation_shortcuts()
         self.bottom_bar = QWidget(root)
         bottom = QHBoxLayout(self.bottom_bar)
         bottom.setContentsMargins(0, 0, 0, 0)
@@ -1119,6 +1262,7 @@ class Window(QMainWindow):
             self.sync_frame()
             self.update_image_actions()
             self.update_bottom_items()
+            self.sync_playback_bar()
             self.gallery.clamp()
             self.gallery.setFocus()
             self.gallery.update()
@@ -1142,6 +1286,7 @@ class Window(QMainWindow):
             a.setEnabled(False)
         self.escape_shortcut.setEnabled(True)
         self.fixed_mode = True
+        self.sync_playback_bar()
         self.gallery.fixed = True
         self.gallery.offset = QPointF()
         self.gallery.drag = None
@@ -1191,6 +1336,7 @@ class Window(QMainWindow):
             else:
                 self.showNormal()
                 self.setGeometry(self.previous_geometry)
+        self.sync_playback_bar()
         self.update_image_actions()
         if sys.platform == 'win32' and not self.isFullScreen():
             self.enable_native_resize()
@@ -1231,6 +1377,7 @@ class Window(QMainWindow):
             self.sync_frame()
 
     def closeEvent(self, event):
+        self.stop_animation()
         self.cancel_scan()
         # Save the ordinary window, not the temporary image-only geometry.
         if self.fixed_mode:
@@ -1565,7 +1712,10 @@ class Window(QMainWindow):
             ('zoom', 'Zoom modifier'),
             ('pan', 'Panning'),
             ('vertical', 'Vertical panning modifier'),
-            ('horizontal', 'Horizontal panning modifier')
+            ('horizontal', 'Horizontal panning modifier'),
+            ('play', 'Play / Pause'),
+            ('prev_frame', 'Previous animation frame'),
+            ('next_frame', 'Next animation frame')
         ]:
             field = QPushButton()
             field.setMinimumWidth(150)
@@ -1580,7 +1730,11 @@ class Window(QMainWindow):
             if len(set(assigned)) != len(assigned):
                 notice(dialog, 'Keybinds', 'Choose distinct keys for each action.')
                 return
+            if any(values[k] and not values[k].startswith('Key:') for k in ('play', 'prev_frame', 'next_frame')):
+                notice(dialog, 'Keybinds', 'Playback shortcuts require a keyboard key.')
+                return
             self.bindings = values.copy()
+            self.refresh_animation_shortcuts()
             self.gallery.bindings = self.bindings
             self.gallery.wheel = 0
             self.gallery.mode = None
@@ -1597,6 +1751,156 @@ class Window(QMainWindow):
         dialog.exec()
         self.gallery.setFocus()
 
+    def refresh_animation_shortcuts(self):
+        for shortcut in self.animation_shortcuts:
+            shortcut.setEnabled(False)
+            shortcut.deleteLater()
+        self.animation_shortcuts = []
+        for key, callback in (('play', self.toggle_animation),
+                              ('prev_frame', lambda: self.step_animation(-1)),
+                              ('next_frame', lambda: self.step_animation(1))):
+            value = self.bindings.get(key, '')
+            if value.startswith('Key:'):
+                shortcut = QShortcut(QKeySequence(int(value[4:])), self)
+                shortcut.setAutoRepeat(False)
+                shortcut.activated.connect(callback)
+                self.animation_shortcuts.append(shortcut)
+        self.sync_playback_bar()
+
+    def update_play_button(self):
+        playing = self.animation_playing
+        self.play_button.setIcon(self.playback_icon("pause" if playing else "play"))
+        label = 'Pause' if playing else 'Play'
+        self.play_button.setToolTip(label)
+        self.play_button.setAccessibleName(label)
+
+    def playback_icon(self, kind):
+        names = {'play': 'play', 'pause': 'pause', 'restart': 'skip-back'}
+        return self.media_icon(names[kind])
+
+    def update_loop_icon(self, enabled):
+        self.loop_button.setIcon(self.media_icon('repeat' if enabled else 'repeat-off'))
+
+    def media_icon(self, name):
+        if not hasattr(self, '_media_icons'):
+            self._media_icons = {}
+        if name not in self._media_icons:
+            self._media_icons[name] = QIcon(str(ROOT / 'assets' / 'icons' / (name + '.svg')))
+        return self._media_icons[name]
+
+    def sync_playback_bar(self):
+        active = bool(self.animation_durations) and not self.fixed_mode
+        self.playback_bar.setVisible(active and not self.gallery.fullscreen)
+        for shortcut in self.animation_shortcuts:
+            shortcut.setEnabled(active)
+
+    def stop_animation(self):
+        self.animation_timer.stop()
+        if self.animation is not None:
+            self.animation.stop()
+            self.animation = None
+        self.animation_durations = []
+        self.animation_playing = False
+        self.animation_waiting = False
+        self.sync_playback_bar()
+
+    def start_animation(self, path):
+        session = AnimationSession(path)
+        self.animation = session
+        session.ready.connect(self.animation_ready, Qt.ConnectionType.QueuedConnection)
+        session.frame.connect(self.animation_frame, Qt.ConnectionType.QueuedConnection)
+        session.failed.connect(self.animation_failed, Qt.ConnectionType.QueuedConnection)
+        session.start()
+
+    @Slot(object, object)
+    def animation_ready(self, durations, starts):
+        if self.sender() is not self.animation or not durations:
+            return
+        self.animation_durations = durations
+        self.animation_starts = starts
+        self.animation_playing = True
+        self.loop_button.setChecked(True)
+        self.timeline.blockSignals(True)
+        self.timeline.setRange(0, min(starts[-1], 2147483647))
+        self.timeline.setValue(0)
+        self.timeline.blockSignals(False)
+        self.update_play_button()
+        self.sync_playback_bar()
+        self.request_animation_frame(0)
+
+    @Slot(str)
+    def animation_failed(self, message):
+        if self.sender() is self.animation:
+            self.stop_animation()
+            self.status.setToolTip('Animation decoding failed: ' + message)
+
+    def request_animation_frame(self, index):
+        if not self.animation_durations:
+            return
+        self.animation_timer.stop()
+        self.animation_serial += 1
+        self.animation_waiting = True
+        self.animation.seek(self.animation_serial, index)
+
+    @Slot(int, int, QImage)
+    def animation_frame(self, serial, index, image):
+        if self.sender() is not self.animation or serial != self.animation_serial:
+            return
+        self.animation_waiting = False
+        self.animation_index = index
+        self.gallery.pix = QPixmap.fromImage(image)
+        self.gallery.invalidate()
+        self.update_resize_limits()
+        elapsed = self.animation_starts[index]
+        self.timeline.blockSignals(True)
+        if not self.timeline.isSliderDown():
+            self.timeline.setValue(elapsed)
+        self.timeline.blockSignals(False)
+        def stamp(ms):
+            return f'{ms // 60000}:{ms // 1000 % 60:02d}'
+        self.time_label.setText(f'{stamp(elapsed)} / {stamp(self.animation_starts[-1])}')
+        self.resume_animation_timer()
+
+    def resume_animation_timer(self):
+        if self.animation_durations and self.animation_playing and not self.animation_waiting and not self.timeline.isSliderDown():
+            self.animation_timer.start(self.animation_durations[self.animation_index])
+
+    def animation_tick(self):
+        if not self.animation_playing or not self.animation_durations:
+            return
+        index = self.animation_index + 1
+        if index == len(self.animation_durations):
+            if not self.loop_button.isChecked():
+                self.animation_playing = False
+                self.update_play_button()
+                self.timeline.blockSignals(True)
+                self.timeline.setValue(self.timeline.maximum())
+                self.timeline.blockSignals(False)
+                return
+            index = 0
+        self.request_animation_frame(index)
+
+    def toggle_animation(self):
+        if self.fixed_mode or not self.animation_durations:
+            return
+        self.animation_playing = not self.animation_playing
+        self.update_play_button()
+        if not self.animation_playing:
+            self.animation_timer.stop()
+        elif self.animation_index == len(self.animation_durations) - 1 and not self.loop_button.isChecked():
+            self.request_animation_frame(0)
+        else:
+            self.resume_animation_timer()
+
+    def seek_animation(self, ms):
+        if self.animation_durations:
+            index = min(len(self.animation_durations) - 1, bisect.bisect_right(self.animation_starts, ms) - 1)
+            self.request_animation_frame(index)
+
+    def step_animation(self, direction):
+        if not self.fixed_mode and self.animation_durations and not self.animation_playing:
+            self.request_animation_frame(max(0, min(len(self.animation_durations) - 1, self.animation_index + direction)))
+
     def change_zoom(self, v):
         self.size.setText(f'{v}%')
         self.gallery.set_zoom(v)
@@ -1606,6 +1910,8 @@ class Window(QMainWindow):
             return
         if not 0 <= i < len(self.pages):
             return
+        self.stop_animation()
+        self.status.setToolTip('')
         self.fit()
         self.gallery.drag = None
         self.gallery.unsetCursor()
@@ -1625,6 +1931,8 @@ class Window(QMainWindow):
             self.gallery.invalidate()
         self.update_resize_limits()
         self.schedule()
+        if animation_candidate(path):
+            self.start_animation(path)
 
     def schedule(self):
         wanted = [i for i in (
@@ -1654,7 +1962,7 @@ class Window(QMainWindow):
         self.pending.pop((generation, i), None)
         if generation == self.generation and abs(i - self.index) <= 2:
             self.cache[i] = image
-            if i == self.index:
+            if i == self.index and not self.animation_durations:
                 self.gallery.load(self.pages[i][0], image)
                 self.update_resize_limits()
             # Bound decoded image cache to 256 MiB, retaining current page.
@@ -1671,6 +1979,7 @@ class Window(QMainWindow):
             self.scan_cancel = None
 
     def close_folder(self):
+        self.stop_animation()
         self.cancel_scan()
         self.generation += 1
         self.parent_path = None
@@ -1760,7 +2069,7 @@ class Window(QMainWindow):
             return
         # Copy decoded image pixels, not the file or the scaled viewport.
         # Future animated media can supply its current frame here.
-        image = self.cache.get(self.index)
+        image = self.gallery.pix.toImage() if self.animation_durations else self.cache.get(self.index)
         if image is None or image.isNull():
             image = self.gallery.pix.toImage()
         QApplication.clipboard().setImage(image)
@@ -1805,7 +2114,7 @@ class Window(QMainWindow):
             if not url.isLocalFile():
                 continue
             path = url.toLocalFile()
-            if Path(path).is_file() and (is_pdf(Path(path)) or is_psd(Path(path)) or QImageReader(path).canRead()):
+            if Path(path).is_file() and (is_pdf(Path(path)) or is_psd(Path(path)) or Path(path).suffix.lower() == '.apng' or QImageReader(path).canRead()):
                 return path
         return None
 
@@ -1827,7 +2136,7 @@ class Window(QMainWindow):
 
     def open_image(self, path):
         image = Path(os.path.abspath(path))
-        if not image.is_file() or not (is_pdf(image) or is_psd(image) or QImageReader(str(image)).canRead()):
+        if not image.is_file() or not (is_pdf(image) or is_psd(image) or image.suffix.lower() == '.apng' or QImageReader(str(image)).canRead()):
             notice(self, 'Open image', 'The selected file is not a readable image.')
             return
         self.load_folder(str(image.parent), add_recent=False, initial_image=image)
