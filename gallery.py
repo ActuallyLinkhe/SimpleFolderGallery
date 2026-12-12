@@ -205,8 +205,8 @@ def render_pdf_page(path, page):
         points = document.pagePointSize(page)
         if points.width() <= 0 or points.height() <= 0:
             return QImage()
-        # PDF points are 1/72 inch. Render at 144 DPI, bounded for large pages.
-        scale = min(2.0, 8192 / max(points.width(), points.height()))
+        # PDF points are 1/72 inch. Render at 300 DPI, bounded for large pages.
+        scale = min(300 / 72, 8192 / max(points.width(), points.height()))
         size = QSize(max(1, round(points.width() * scale)),
                      max(1, round(points.height() * scale)))
         rendered = document.render(page, size)
