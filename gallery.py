@@ -3,14 +3,16 @@ from contextlib import ExitStack
 from metadata import load_info, enrich, ROOT, REPO
 from pathlib import Path
 from sfg.models import Page
+from sfg import media
+from sfg.media import (is_pdf, is_psd, is_video, animation_candidate,
+                       password_key, pdf_page_count, PdfDocumentCache,
+                       pdf_render_size, decode_estimate)
 from collections import OrderedDict
-import struct
-import hashlib
 import base64
-from PIL import Image, ImageMath
+from PIL import Image
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
 from PySide6.QtCore import QUrl, Qt, QEvent, QRect, QTimer, QPointF, QRectF, Signal, QObject, Slot, QSettings, QSize, QPoint
-from PySide6.QtGui import QPainter, QColor, QImageReader, QPixmap, QCursor, QImage, QKeySequence, QPalette, QPen, QShortcut, QIcon
+from PySide6.QtGui import QPainter, QColor, QPixmap, QCursor, QImage, QKeySequence, QPalette, QPen, QShortcut, QIcon
 from PySide6.QtPdf import QPdfDocument
 from PySide6.QtWidgets import (
     QApplication,
@@ -82,77 +84,7 @@ def binding_name(value):
     return value
 
 
-def is_pdf(path):
-    return path.suffix.lower() == '.pdf'
-
-
-def is_psd(path):
-    return path.suffix.lower() == '.psd'
-
-
-def load_psd_composite(path):
-    # Pillow's PSD decoder uses the RGB band count rather than the stored
-    # channel count when locating the RLE data in RGB files with >4 channels.
-    with Image.open(path, formats=['PSD']) as source, open(path, 'rb') as stream:
-        stream.seek(12)
-        channels, height, width, depth, mode = struct.unpack('>HIIHH', stream.read(14))
-        if mode != 3 or depth != 8 or channels <= 4:
-            return source.convert('RGBA')
-        for _ in range(2):
-            stream.seek(struct.unpack('>I', stream.read(4))[0], 1)
-        section_size = struct.unpack('>I', stream.read(4))[0]
-        section_end = stream.tell() + section_size
-        has_alpha = False
-        if section_size >= 6:
-            layer_size = struct.unpack('>I', stream.read(4))[0]
-            if layer_size >= 2:
-                has_alpha = struct.unpack('>h', stream.read(2))[0] < 0
-        stream.seek(section_end)
-        compression = struct.unpack('>H', stream.read(2))[0]
-        if compression not in (0, 1):
-            raise OSError('Unsupported multi-channel PSD compression')
-        if compression == 1:
-            counts = struct.unpack(f'>{channels * height}H', stream.read(channels * height * 2))
-        bands = []
-        for index in range(4 if has_alpha else 3):
-            length = sum(counts[index * height:(index + 1) * height]) if compression == 1 else width * height
-            data = stream.read(length)
-            if len(data) != length:
-                raise OSError('Truncated PSD composite')
-            bands.append(Image.frombytes('L', (width, height), data,
-                                         'packbits' if compression == 1 else 'raw', 'L'))
-        if not has_alpha:
-            return Image.merge('RGB', bands).convert('RGBA')
-        alpha = bands[3]
-        # PSD merged transparency is stored against white. Recover straight RGB.
-        denominator = alpha.point([max(1, value) for value in range(256)])
-        rgb = [ImageMath.lambda_eval(
-            lambda v: v['convert'](((v['c'] - 255) * 255 + v['a'] * 255 + v['d'] / 2) / v['d'], 'L'),
-            c=band, a=alpha, d=denominator) for band in bands[:3]]
-        return Image.merge('RGBA', (*rgb, alpha))
-
-
-def render_psd(path):
-    composite = load_psd_composite(path)
-    width, height = composite.size
-    pixels = composite.tobytes()
-    return QImage(pixels, width, height, width * 4,
-                  QImage.Format.Format_RGBA8888).copy()
-
-
-VIDEO_EXTENSIONS = {'.mp4', '.m4v', '.mkv', '.webm', '.mov', '.avi', '.wmv', '.mpeg', '.mpg'}
 VOLUME_KEYS = {Qt.Key.Key_Up: 5, Qt.Key.Key_Down: -5, Qt.Key.Key_Right: 1, Qt.Key.Key_Left: -1}
-
-def is_video(path):
-    return path.suffix.lower() in VIDEO_EXTENSIONS
-
-
-ANIMATION_EXTENSIONS = {'.gif', '.webp', '.png', '.apng'}
-
-
-def animation_candidate(path):
-    return path.suffix.lower() in ANIMATION_EXTENSIONS
-
 
 class AnimationSession(QObject):
     ready = Signal(object, object)
@@ -216,23 +148,12 @@ class AnimationSession(QObject):
                         stack.close()
                         source = stack.enter_context(Image.open(self.path))
                     source.seek(target)
-                    rgba = source.convert('RGBA')
-                    w, h = rgba.size
-                    image = QImage(rgba.tobytes(), w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
+                    image = media.rgba_image(source)
                     if not self.cancelled:
                         self.frame.emit(serial, index, image)
         except Exception as exc:
             if not self.cancelled:
                 self.failed.emit(str(exc))
-
-
-def password_key(path):
-    # Content identity lets renamed or moved copies reuse the same password.
-    digest = hashlib.sha256()
-    with path.open('rb') as source:
-        for block in iter(lambda: source.read(1024 * 1024), b''):
-            digest.update(block)
-    return 'pdfPasswords/' + digest.hexdigest()
 
 
 def protect_password(data, decrypt=False):
@@ -262,78 +183,6 @@ def protect_password(data, decrypt=False):
         kernel.LocalFree(output.pbData)
 
 
-def pdf_page_count(path, password=None):
-    document = QPdfDocument(None)
-    try:
-        if password is not None:
-            document.setPassword(password)
-        error = document.load(str(path))
-        return document.pageCount() if error == QPdfDocument.Error.None_ else 0, error
-    finally:
-        document.close()
-
-
-class PdfDocumentCache:
-    """One document, owned and closed exclusively by its decoding thread."""
-    def __init__(self):
-        self.document = None
-        self.key = None
-
-    def clear(self):
-        if self.document is not None:
-            self.document.close()
-            self.document = None
-        self.key = None
-
-    def get(self, path, password, generation):
-        stat = path.stat()
-        key = (generation, path, password, stat.st_size, stat.st_mtime_ns,
-               stat.st_ctime_ns)
-        if self.key == key and self.document is not None:
-            return self.document
-        self.clear()
-        document = QPdfDocument(None)
-        try:
-            if password is not None:
-                document.setPassword(password)
-            if document.load(str(path)) != QPdfDocument.Error.None_:
-                return None
-            self.document = document
-            self.key = key
-            return document
-        finally:
-            if self.document is not document:
-                document.close()
-
-
-def pdf_render_size(document, page):
-    if not 0 <= page < document.pageCount():
-        return None
-    points = document.pagePointSize(page)
-    if min(points.width(), points.height()) <= 0:
-        return None
-    scale = min(300 / 72, 8192 / max(points.width(), points.height()))
-    return QSize(max(1, round(points.width() * scale)),
-                 max(1, round(points.height() * scale)))
-
-
-def render_pdf_page(document, page):
-    size = pdf_render_size(document, page)
-    if size is None:
-        return QImage()
-    rendered = document.render(page, size)
-    if rendered.isNull():
-        return rendered
-    image = QImage(rendered.size(), QImage.Format.Format_RGB32)
-    if image.isNull():
-        return image
-    image.fill(QColor('white'))
-    painter = QPainter(image)
-    painter.drawImage(0, 0, rendered)
-    painter.end()
-    return image
-
-
 MIB = 1024 * 1024
 MAX_CACHE = 512 * MIB
 
@@ -353,21 +202,6 @@ def memory_budget():
         except (OSError, AttributeError):
             pass
     return 256 * MIB
-
-
-def decode_estimate(path, pdf_page, document=None):
-    # Header-only estimate; unknown sizes are not speculatively decoded.
-    if pdf_page is not None:
-        size = pdf_render_size(document, pdf_page) if document is not None else None
-        return size.width() * size.height() * 12 if size is not None else None
-    if is_psd(path) or path.suffix.lower() == '.apng':
-        with Image.open(path) as source:
-            w, h = source.size
-        return w * h * (32 if is_psd(path) else 16)
-    size = QImageReader(str(path)).size()
-    if size.isValid():
-        return size.width() * size.height() * 16
-    return None
 
 
 class DecodeSignals(QObject):
@@ -413,21 +247,9 @@ class Decode:
             self.signals.done.emit(self.generation, self.index, QImage(), '', True)
             return
         try:
-            if self.pdf_page is not None:
-                image = render_pdf_page(document, self.pdf_page) if document is not None else QImage()
-            elif self.path.suffix.lower() == '.apng':
-                with Image.open(self.path) as source:
-                    rgba = source.convert('RGBA')
-                    w, h = rgba.size
-                    image = QImage(rgba.tobytes(), w, h, w * 4, QImage.Format.Format_RGBA8888).copy()
-            elif is_psd(self.path):
-                image = render_psd(self.path)
-            else:
-                reader = QImageReader(str(self.path))
-                reader.setAutoTransform(True)
-                image = reader.read()
-                if image.isNull():
-                    reason = reader.errorString()
+            image, reader_reason = media.decode_image(self.path, self.pdf_page, document)
+            if reader_reason:
+                reason = reader_reason
         except Exception as exc:
             image = QImage()
             reason = str(exc)
@@ -517,7 +339,7 @@ def scan_folder(root, formats, initial_image, cancelled, request_password):
         for name in names:
             if cancelled.is_set():
                 return None
-            if is_video(Path(name)) or is_pdf(Path(name)) or is_psd(Path(name)) or Path(name).suffix.lower() == '.apng' or Path(name).suffix.lower().lstrip('.') in formats:
+            if media.indexed_media(Path(name), formats):
                 files.append(Path(directory) / name)
         if initial_image is not None and Path(directory) == initial_image.parent and initial_image not in files:
             files.append(initial_image)
@@ -2771,7 +2593,7 @@ class Window(QMainWindow):
             if not url.isLocalFile():
                 continue
             path = url.toLocalFile()
-            if Path(path).is_file() and (is_video(Path(path)) or is_pdf(Path(path)) or is_psd(Path(path)) or Path(path).suffix.lower() == '.apng' or QImageReader(path).canRead()):
+            if media.can_open_media(Path(path)):
                 return path
         return None
 
@@ -2793,7 +2615,7 @@ class Window(QMainWindow):
 
     def open_image(self, path):
         image = Path(os.path.abspath(path))
-        if not image.is_file() or not (is_video(image) or is_pdf(image) or is_psd(image) or image.suffix.lower() == '.apng' or QImageReader(str(image)).canRead()):
+        if not media.can_open_media(image):
             notice(self, 'Open image', 'The selected file is not a readable image.')
             return
         self.load_folder(str(image.parent), add_recent=False, initial_image=image)
@@ -2825,7 +2647,7 @@ class Window(QMainWindow):
         generation = self.generation
         cancelled = threading.Event()
         self.scan_cancel = cancelled
-        formats = {bytes(x).decode().lower() for x in QImageReader.supportedImageFormats()}
+        formats = media.supported_image_formats()
         def request_password(pdf, key, previous):
             request = dict(path=pdf, key=key, previous=previous, password=None, done=threading.Event())
             self.password_requested.emit(generation, request)

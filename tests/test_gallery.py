@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 import gallery
+from sfg import media
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import QSizeF
 
@@ -98,7 +99,7 @@ class GalleryTests(unittest.TestCase):
             p = Path(tmp) / 'book.pdf'
             p.touch()
             error = gallery.QPdfDocument.Error.None_
-            with patch.object(gallery, 'QPdfDocument') as factory:
+            with patch.object(media, 'QPdfDocument') as factory:
                 from unittest.mock import Mock
                 factory.Error.None_ = error
                 docs = [Mock() for _ in range(4)]
