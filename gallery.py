@@ -1011,8 +1011,8 @@ class BindCapture(StyledDialog):
         if e.key() == Qt.Key.Key_Escape:
             self.reject()
             return
-        if e.key() in VOLUME_KEYS or e.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F11):
-            return  # Reserved for fullscreen.
+        if e.key() in VOLUME_KEYS or e.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F11, Qt.Key.Key_F5):
+            return  # Reserved application shortcuts.
         if e.key() == Qt.Key.Key_Delete:
             self.value = ''
         else:
@@ -1069,7 +1069,7 @@ class Window(QMainWindow):
                 Qt.Key.Key_Space,
                 Qt.Key.Key_Return,
                 Qt.Key.Key_Enter,
-                Qt.Key.Key_F11, *VOLUME_KEYS
+                Qt.Key.Key_F11, Qt.Key.Key_F5, *VOLUME_KEYS
             )}:
                 self.bindings[k] = v
                 continue
@@ -1222,16 +1222,19 @@ class Window(QMainWindow):
         self.open_action = opened.addAction('Open parent folder…', self.open_folder)
         self.close_action = opened.addAction('Close parent folder', self.close_folder)
         self.reopen_action = opened.addAction('Reopen last folder', self.reopen_last_folder)
+        self.reload_folder_action = opened.addAction('Reload current folder', self.reload_current_folder)
         for action, sequence in (
             (self.open_action, 'Ctrl+O'),
             (self.close_action, 'Ctrl+W'),
-            (self.reopen_action, 'Ctrl+Shift+T')
+            (self.reopen_action, 'Ctrl+Shift+T'),
+            (self.reload_folder_action, 'F5')
         ):
             action.setShortcut(QKeySequence(sequence))
             action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
             action.setAutoRepeat(False)
             self.addAction(action)
         self.close_action.setEnabled(False)
+        self.reload_folder_action.setEnabled(False)
         opened.addSeparator()
         self.recent_menu = opened.addMenu('Recent folders')
         self.recent_actions = []
@@ -1632,6 +1635,12 @@ class Window(QMainWindow):
     def reopen_last_folder(self):
         if self.last_folder:
             self.load_folder(self.last_folder, add_recent=self.last_add_recent)
+
+    def reload_current_folder(self):
+        if self.fixed_mode or self.parent_path is None:
+            return
+        current = self.pages[self.index] if 0 <= self.index < len(self.pages) else None
+        self.load_folder(self.parent_path, refreshing=True, restore_page=current, restore_index=self.index)
 
     def register_menu_shortcut(self, action, sequence):
         action.setShortcut(QKeySequence(sequence))
@@ -2481,6 +2490,7 @@ class Window(QMainWindow):
         self.clear_status()
         self.update_resize_limits()
         self.close_action.setEnabled(False)
+        self.reload_folder_action.setEnabled(False)
         self.folder_menu.setEnabled(False)
         self.files_action.setEnabled(False)
         self.jump_action.setEnabled(False)
@@ -2620,26 +2630,29 @@ class Window(QMainWindow):
             return
         self.load_folder(str(image.parent), add_recent=False, initial_image=image)
 
-    def load_folder(self, path, startup=False, add_recent=True, initial_image=None):
+    def load_folder(self, path, startup=False, add_recent=True, initial_image=None,
+                    refreshing=False, restore_page=None, restore_index=0):
         if not Path(path).is_dir():
             if not startup:
                 notice(self, 'Open parent folder', 'Folder is no longer available.')
             return
         path = os.path.abspath(path)
-        self.last_folder = path
-        self.last_add_recent = add_recent
-        self.settings.setValue('last_folder', path)
-        self.settings.setValue('last_add_recent', add_recent)
-        if add_recent:
-            self.recent = [path] + [p for p in self.recent if os.path.normcase(p) != os.path.normcase(path)]
-            self.recent = self.recent[:10]
-            self.settings.setValue('recent', self.recent)
-        self.settings.sync()
-        self.refresh_recent()
+        if not refreshing:
+            self.last_folder = path
+            self.last_add_recent = add_recent
+            self.settings.setValue('last_folder', path)
+            self.settings.setValue('last_add_recent', add_recent)
+            if add_recent:
+                self.recent = [path] + [p for p in self.recent if os.path.normcase(p) != os.path.normcase(path)]
+                self.recent = self.recent[:10]
+                self.settings.setValue('recent', self.recent)
+            self.settings.sync()
+            self.refresh_recent()
         self.close_folder()
         self.parent_path = path
         self.gallery.has_parent = True
         self.close_action.setEnabled(True)
+        self.reload_folder_action.setEnabled(True)
         self.gallery.error = 'Scanning…'
         self.gallery.invalidate()
         self.status.setText('Scanning…')
@@ -2658,6 +2671,12 @@ class Window(QMainWindow):
         def worker():
             try:
                 result = scan_folder(Path(path), formats, initial_image, cancelled, request_password)
+                if refreshing and result is not None and restore_page is not None:
+                    pages, entries, _, issues, passwords = result
+                    index = next((i for i, page in enumerate(pages)
+                                  if page.path == restore_page.path and page.pdf_page == restore_page.pdf_page),
+                                 min(restore_index, max(0, len(pages) - 1)))
+                    result = pages, entries, index, issues, passwords
             except Exception as exc:
                 result = str(exc)
             if not cancelled.is_set():
