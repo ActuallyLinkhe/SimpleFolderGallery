@@ -2,6 +2,7 @@ import os, re, sys, shutil, math, html, threading, bisect
 from contextlib import ExitStack
 from metadata import load_info, enrich, ROOT, REPO
 from pathlib import Path
+from sfg.models import Page
 from collections import OrderedDict
 import struct
 import hashlib
@@ -540,7 +541,7 @@ def scan_folder(root, formats, initial_image, cancelled, request_password):
                 return
             if target is not None and os.path.normcase(str(path)) == target and pdf_page in (None, 0):
                 index = len(pages)
-            pages.append((path, group, local, len(items), pdf_page))
+            pages.append(Page(path, group, local, len(items), pdf_page))
 
     for folder, files in groups:
         if cancelled.is_set():
@@ -1856,7 +1857,8 @@ class Window(QMainWindow):
         form.addRow('Scope', scope)
         page = QSpinBox()
         form.addRow('Page', page)
-        _, _, local, total, _ = self.pages[self.index]
+        page_info = self.pages[self.index]
+        local, total = page_info.local, page_info.total
         start = self.index - local + 1
         def update_scope(i):
             page.setRange(1, total if i == 0 else len(self.pages))
@@ -1890,7 +1892,7 @@ class Window(QMainWindow):
             item.setToolTip(name)
             item.setData(Qt.ItemDataRole.UserRole, index)
             listing.addItem(item)
-        listing.setCurrentRow(self.pages[self.index][1])
+        listing.setCurrentRow(self.pages[self.index].group)
         listing.scrollToItem(listing.currentItem())
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         layout.addWidget(buttons)
@@ -1955,7 +1957,8 @@ class Window(QMainWindow):
         layout.addWidget(listing, 1)
         role = Qt.ItemDataRole.UserRole
         rows = []
-        for index, (path, group, local, total, pdf_page) in enumerate(self.pages):
+        for index, page_info in enumerate(self.pages):
+            path, group, pdf_page = page_info.path, page_info.group, page_info.pdf_page
             if pdf_page not in (None, 0):
                 continue
             folder = self.folder_entries[group][0]
@@ -1964,9 +1967,9 @@ class Window(QMainWindow):
             item.setData(role, index)
             listing.addItem(item)
             rows.append((item, group, path.name.casefold()))
-        current_path = self.pages[self.index][0]
+        current_path = self.pages[self.index].path
         for item, _, _ in rows:
-            if self.pages[item.data(role)][0] == current_path:
+            if self.pages[item.data(role)].path == current_path:
                 listing.setCurrentItem(item)
                 break
         footer = QHBoxLayout()
@@ -1997,8 +2000,8 @@ class Window(QMainWindow):
                     matches_scope = group == -1 or group == file_group
                     if not matches_scope:
                         scope_page = self.pages[self.folder_entries[group][1]]
-                        file_path = self.pages[item.data(role)][0]
-                        matches_scope = scope_page[4] is None and file_path.parent == scope_page[0].parent
+                        file_path = self.pages[item.data(role)].path
+                        matches_scope = scope_page.pdf_page is None and file_path.parent == scope_page.path.parent
                     visible = matches_scope and query in filename
                     item.setHidden(not visible)
                     if visible:
@@ -2193,7 +2196,7 @@ class Window(QMainWindow):
             self.stop_animation()
             self.status.setToolTip('Animation decoding failed: ' + message)
             if self.pages:
-                self.record_issue(self.pages[self.index][0], 'Animation decoding failed: ' + message)
+                self.record_issue(self.pages[self.index].path, 'Animation decoding failed: ' + message)
 
     def request_animation_frame(self, index):
         if not self.animation_durations:
@@ -2389,7 +2392,7 @@ class Window(QMainWindow):
             self.gallery.invalidate()
             self.status.setToolTip(message)
             if self.pages:
-                self.record_issue(self.pages[self.index][0], message or "Video playback failed.")
+                self.record_issue(self.pages[self.index].path, message or "Video playback failed.")
 
     def change_zoom(self, v):
         self.size.setText(f'{v}%')
@@ -2423,7 +2426,8 @@ class Window(QMainWindow):
         self.gallery.unsetCursor()
         self.index = i
         self.skipped.clear()
-        path, group, local, total, pdf_page = self.pages[i]
+        page_info = self.pages[i]
+        path, local, total = page_info.path, page_info.local, page_info.total
         self.status.setText(f'{path.name} - {path.parent.name}' if path.parent.name else path.name)
         self.current_count.setText(f'Page {local}/{total}')
         self.overall_count.setText(f'Overall {i + 1}/{len(self.pages)}')
@@ -2484,7 +2488,7 @@ class Window(QMainWindow):
         self.trim_cache()
         current = self.index
         key = (self.generation, current)
-        needs_current = not is_video(self.pages[current][0]) and current not in self.cache
+        needs_current = not is_video(self.pages[current].path) and current not in self.cache
         if needs_current:
             # Do not launch speculative work while a requested page is outstanding.
             for k, job in self.pending.items():
@@ -2501,14 +2505,14 @@ class Window(QMainWindow):
         if allowance <= 0:
             return
         for i in wanted[1:]:
-            if is_video(self.pages[i][0]) or i in self.cache or i in self.skipped:
+            if is_video(self.pages[i].path) or i in self.cache or i in self.skipped:
                 continue
             self.start_decode(i, allowance)
             break
 
     def start_decode(self, i, allowance):
-        job = Decode(self.generation, i, self.pages[i][0], self.pages[i][4],
-                     self.pdf_passwords.get(self.pages[i][0]), allowance)
+        job = Decode(self.generation, i, self.pages[i].path, self.pages[i].pdf_page,
+                     self.pdf_passwords.get(self.pages[i].path), allowance)
         job.signals.done.connect(self.decoded, Qt.ConnectionType.QueuedConnection)
         self.pending[(self.generation, i)] = job
         self.pool.start(job, 1 if allowance is None else 0)
@@ -2525,11 +2529,11 @@ class Window(QMainWindow):
                     self.skipped.add(i)
             else:
                 if reason:
-                    self.record_issue(self.pages[i][0], reason)
+                    self.record_issue(self.pages[i].path, reason)
                 if abs(i - self.index) <= 2:
                     self.cache[i] = image
                     if i == self.index and not self.animation_durations:
-                        self.gallery.load(self.pages[i][0], image)
+                        self.gallery.load(self.pages[i].path, image)
                         self.update_resize_limits()
                     self.trim_cache()
         self.schedule()
@@ -2666,7 +2670,7 @@ class Window(QMainWindow):
     def open_in_explorer(self):
         if self.fixed_mode or sys.platform != 'win32' or not 0 <= self.index < len(self.pages):
             return
-        path = self.pages[self.index][0]
+        path = self.pages[self.index].path
         if not path.is_file():
             notice(self, 'Open in Explorer', 'The original file no longer exists.')
             return
@@ -2731,7 +2735,7 @@ class Window(QMainWindow):
     def save_page_copy(self):
         if not 0 <= self.index < len(self.pages):
             return
-        source = self.pages[self.index][0]
+        source = self.pages[self.index].path
         destination, _ = QFileDialog.getSaveFileName(
             self,
             'Save copy of current page',

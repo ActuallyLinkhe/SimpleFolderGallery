@@ -47,8 +47,10 @@ class GalleryTests(unittest.TestCase):
                 p.touch()
             target = root / '[02] Two/page_10.png'
             pages, groups, index, issues, passwords = gallery.scan_folder(root, {'png'}, target, threading.Event(), None)
-            self.assertEqual([p[0].name for p in pages], ['root.png','a.psd','page_2.png','page_10.png'])
+            self.assertEqual([p.path.name for p in pages], ['root.png','a.psd','page_2.png','page_10.png'])
             self.assertEqual(index, 3)
+            self.assertEqual([(p.group, p.local, p.total, p.pdf_page) for p in pages],
+                             [(0, 1, 1, None), (1, 1, 1, None), (2, 1, 2, None), (2, 2, 2, None)])
             self.assertEqual([g[1] for g in groups], [0,1,2])
             self.assertEqual(issues, {})
             self.assertEqual(passwords, {})
@@ -65,7 +67,7 @@ class GalleryTests(unittest.TestCase):
             (root / 'book.pdf').touch()
             with patch.object(gallery, 'pdf_page_count', return_value=(3, gallery.QPdfDocument.Error.None_)):
                 pages, groups, _, issues, _ = gallery.scan_folder(root, {'png'}, None, threading.Event(), None)
-            self.assertEqual([p[4] for p in pages], [0,1,2])
+            self.assertEqual([p.pdf_page for p in pages], [0,1,2])
             self.assertEqual(groups, [('book.pdf', 0)])
             self.assertFalse(issues)
 
