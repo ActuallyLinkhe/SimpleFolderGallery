@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PySide6.QtCore import QSettings, Qt
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QPixmap, QKeySequence
 from PySide6.QtWidgets import QApplication
 from sfg import settings
 from sfg.models import Page
@@ -108,7 +108,7 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(w.volume_shortcuts[0].key().toString(), 'U')
         with patch.object(w, 'toggle_fullscreen') as fullscreen:
             w.keyboard_play()
-            fullscreen.assert_called_once()
+            fullscreen.assert_not_called()
         with patch.object(w, 'video', object()), patch.object(w, 'toggle_animation') as play:
             w.keyboard_play()
             play.assert_called_once()
@@ -149,3 +149,56 @@ class WindowTests(unittest.TestCase):
         self.assertTrue(settings.valid_binding('mouse_forward', 'Mouse 5'))
         self.assertFalse(settings.valid_binding('mouse_forward', 'Key:65'))
         self.assertFalse(settings.valid_binding('keyboard_play', 'Mouse 4'))
+
+    def test_drop_folder_and_file(self):
+        from PySide6.QtCore import QMimeData, QUrl
+        from unittest.mock import Mock
+        folder = self.root / 'nested'
+        folder.mkdir()
+        image = folder / 'a.png'
+        pixmap = QPixmap(10, 10)
+        pixmap.fill(Qt.GlobalColor.white)
+        self.assertTrue(pixmap.save(str(image), 'PNG'))
+        w = self.window
+        def event_for(urls):
+            mime = QMimeData()
+            mime.setUrls(urls)
+            event = Mock()
+            event.mimeData.return_value = mime
+            return event
+        event = event_for([QUrl('https://example.com/a.png'), QUrl.fromLocalFile(str(folder))])
+        w.dragEnterEvent(event)
+        event.accept.assert_called_once()
+        with patch.object(w, 'load_folder') as load:
+            w.dropEvent(event)
+            load.assert_called_once_with(folder.as_posix(), add_recent=False)
+        with patch.object(w, 'open_image') as open_image:
+            w.dropEvent(event_for([QUrl.fromLocalFile(str(image))]))
+            open_image.assert_called_once_with(image.as_posix())
+        invalid = event_for([QUrl('https://example.com/a.png')])
+        w.dropEvent(invalid)
+        invalid.ignore.assert_called_once()
+        w.fixed_mode = True
+        try:
+            self.assertIsNone(w.dropped_path(event))
+        finally:
+            w.fixed_mode = False
+
+    def test_zoom_menu_labels(self):
+        w = self.window
+        self.assertEqual(w.zoom_in_action.text(), 'Zoom in\tCtrl +')
+        self.assertEqual(w.zoom_out_action.text(), 'Zoom out\tCtrl -')
+        self.assertEqual([k.toString() for k in w.zoom_in_action.shortcuts()], ['Ctrl++', 'Ctrl+='])
+        self.assertEqual(w.zoom_out_action.shortcut().toString(), 'Ctrl+-')
+
+    def test_default_space_behavior(self):
+        w = self.window
+        self.assertEqual(w.fullscreen_shortcut.key(), QKeySequence(Qt.Key.Key_Space))
+        with patch.object(w, 'toggle_fullscreen') as fullscreen, patch.object(w, 'toggle_animation') as playback:
+            w.keyboard_play()
+            fullscreen.assert_not_called()
+            playback.assert_not_called()
+            with patch.object(w, 'video', object()):
+                w.keyboard_play()
+            playback.assert_called_once()
+            fullscreen.assert_not_called()

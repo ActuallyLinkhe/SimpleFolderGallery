@@ -66,7 +66,9 @@ class FolderMixin:
         if path:
             self.load_folder(path)
 
-    def dropped_image(self, event):
+    def dropped_path(self, event):
+        if self.fixed_mode:
+            return None
         mime = event.mimeData()
         if not mime.hasUrls():
             return None
@@ -74,7 +76,7 @@ class FolderMixin:
             if not url.isLocalFile():
                 continue
             path = url.toLocalFile()
-            if media.can_open_media(Path(path)):
+            if Path(path).is_dir() or media.can_open_media(Path(path)):
                 return path
         return None
 

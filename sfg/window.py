@@ -25,7 +25,7 @@ from sfg.folders import FolderMixin
 from sfg.media import animation_candidate, is_video
 from sfg.platform import PlatformMixin, boundary_beep
 from sfg.playback import PlaybackMixin
-from sfg.settings import SettingsMixin, binding_name
+from sfg.settings import SettingsMixin
 from sfg.titlebar import TitleBar
 from sfg.viewer import Gallery
 from sfg.window_dialogs import DialogMixin
@@ -177,8 +177,8 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
         self.fullscreen_action = view.addAction('Toggle fullscreen\tEnter', self.toggle_fullscreen)
         self.fixed_action = view.addAction('Toggle fixed image', self.toggle_fixed)
         self.register_menu_shortcut(self.fixed_action, 'F11')
-        self.zoom_in_action = view.addAction('Zoom in', lambda: self.step_zoom(1))
-        self.zoom_out_action = view.addAction('Zoom out', lambda: self.step_zoom(-1))
+        self.zoom_in_action = view.addAction('Zoom in\tCtrl +', lambda: self.step_zoom(1))
+        self.zoom_out_action = view.addAction('Zoom out\tCtrl -', lambda: self.step_zoom(-1))
         self.zoom_in_action.setShortcuts([QKeySequence('Ctrl++'), QKeySequence('Ctrl+=')])
         self.zoom_out_action.setShortcut(QKeySequence('Ctrl+-'))
         for action in (self.zoom_in_action, self.zoom_out_action):
@@ -261,8 +261,6 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
             return
         if self.video is not None:
             self.toggle_animation()
-        else:
-            self.toggle_fullscreen()
 
     def refresh_navigation_shortcuts(self):
         for action, key in zip(self.page_actions, ('backward', 'forward')):
@@ -270,7 +268,7 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
             action.setShortcut(QKeySequence(int(value[4:])) if value else QKeySequence())
         value = self.bindings['keyboard_play']
         self.fullscreen_shortcut.setKey(QKeySequence(int(value[4:])) if value else QKeySequence())
-        self.fullscreen_action.setText('Toggle fullscreen\tEnter' + ('/' + binding_name(value) if value else ''))
+        self.fullscreen_action.setText('Toggle fullscreen\tEnter')
 
     def update_bottom_items(self):
         if not hasattr(self, 'bottom_items'):
@@ -623,18 +621,21 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
             self.gallery.setFocus()
 
     def dragEnterEvent(self, event):
-        if self.dropped_image(event):
+        if self.dropped_path(event):
             event.setDropAction(Qt.DropAction.CopyAction)
             event.accept()
         else:
             event.ignore()
 
     def dropEvent(self, event):
-        path = self.dropped_image(event)
+        path = self.dropped_path(event)
         if path:
             event.setDropAction(Qt.DropAction.CopyAction)
             event.accept()
-            self.open_image(path)
+            if Path(path).is_dir():
+                self.load_folder(path, add_recent=False)
+            else:
+                self.open_image(path)
         else:
             event.ignore()
 
