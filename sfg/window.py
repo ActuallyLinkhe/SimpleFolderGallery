@@ -4,7 +4,7 @@ import os
 import shutil
 import sys
 from PySide6.QtCore import QEvent, QPointF, QTimer, Qt, Signal, Slot
-from PySide6.QtGui import QImage, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QAction, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -25,7 +25,7 @@ from sfg.folders import FolderMixin
 from sfg.media import animation_candidate, is_video
 from sfg.platform import PlatformMixin, boundary_beep
 from sfg.playback import PlaybackMixin
-from sfg.settings import SettingsMixin
+from sfg.settings import SettingsMixin, binding_name
 from sfg.titlebar import TitleBar
 from sfg.viewer import Gallery
 from sfg.window_dialogs import DialogMixin
@@ -77,6 +77,8 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
         self.viewer_layout = layout
         self.gallery = Gallery()
         self.gallery.bindings = self.bindings
+        self.gallery.mouse_click_navigation = self.mouse_click_navigation
+        self.gallery.videoClicked.connect(self.toggle_animation)
         layout.addWidget(self.gallery, 1)
         self.init_playback(root, layout)
         self.bottom_bar = QWidget(root)
@@ -101,6 +103,7 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
         self.slider.setRange(25, 500)
         self.slider.setValue(100)
         self.slider.setFixedWidth(120)
+        self.slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         zoom_row.addWidget(self.slider)
         self.size = QLabel('100%')
         self.size.setFixedWidth(42)
@@ -171,9 +174,26 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
         self.issues_action = view.addAction('Unreadable files…', self.show_issues)
         self.issues_action.setEnabled(False)
         view.addSeparator()
-        self.fullscreen_action = view.addAction('Toggle fullscreen\tSpacebar/Enter', self.toggle_fullscreen)
+        self.fullscreen_action = view.addAction('Toggle fullscreen\tEnter', self.toggle_fullscreen)
         self.fixed_action = view.addAction('Toggle fixed image', self.toggle_fixed)
         self.register_menu_shortcut(self.fixed_action, 'F11')
+        self.zoom_in_action = view.addAction('Zoom in', lambda: self.step_zoom(1))
+        self.zoom_out_action = view.addAction('Zoom out', lambda: self.step_zoom(-1))
+        self.zoom_in_action.setShortcuts([QKeySequence('Ctrl++'), QKeySequence('Ctrl+=')])
+        self.zoom_out_action.setShortcut(QKeySequence('Ctrl+-'))
+        for action in (self.zoom_in_action, self.zoom_out_action):
+            action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+            action.setAutoRepeat(True)
+            self.addAction(action)
+        self.page_actions = []
+        for key, direction in (('backward', -1), ('forward', 1)):
+            action = QAction('Next page' if direction > 0 else 'Previous page', self)
+            self.addAction(action)
+            action.setShortcut(QKeySequence())
+            action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+            action.setAutoRepeat(True)
+            action.triggered.connect(lambda checked=False, d=direction: self.navigate_page(d))
+            self.page_actions.append(action)
         self.reset_zoom_action = view.addAction('Reset zoom level', self.fit)
         self.reset_zoom_action.setShortcut(QKeySequence('Ctrl+R'))
         self.reset_zoom_action.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
@@ -196,7 +216,6 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
             (self.folder_menu, 'Ctrl+E'),
             (self.files_action, 'Ctrl+Shift+F'),
             (self.jump_action, 'Ctrl+F'),
-            (reload, 'F4'),
             (self.keybinds_action, 'F9'),
             (self.about_action, 'F1')
         ):
@@ -204,11 +223,12 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
         self.slider.valueChanged.connect(self.change_zoom)
         self.gallery.openRequested.connect(self.open_folder)
         self.gallery.step.connect(self.navigate_page)
-        self.gallery.zoomStep.connect(lambda d: self.slider.setValue(self.slider.value() + d * 10))
+        self.gallery.zoomStep.connect(self.step_zoom)
         self.fullscreen_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
         self.fullscreen_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
         self.fullscreen_shortcut.setAutoRepeat(False)
-        self.fullscreen_shortcut.activated.connect(self.toggle_fullscreen)
+        self.fullscreen_shortcut.activated.connect(self.keyboard_play)
+        self.refresh_navigation_shortcuts()
         self.enter_shortcuts = []
         for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             shortcut = QShortcut(QKeySequence(key), self)
@@ -236,6 +256,22 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
         elif reload.isChecked() and self.last_folder:
             QTimer.singleShot(0, lambda: self.load_folder(self.last_folder, startup=True, add_recent=self.last_add_recent))
 
+    def keyboard_play(self):
+        if self.fixed_mode:
+            return
+        if self.video is not None:
+            self.toggle_animation()
+        else:
+            self.toggle_fullscreen()
+
+    def refresh_navigation_shortcuts(self):
+        for action, key in zip(self.page_actions, ('backward', 'forward')):
+            value = self.bindings[key]
+            action.setShortcut(QKeySequence(int(value[4:])) if value else QKeySequence())
+        value = self.bindings['keyboard_play']
+        self.fullscreen_shortcut.setKey(QKeySequence(int(value[4:])) if value else QKeySequence())
+        self.fullscreen_action.setText('Toggle fullscreen\tEnter' + ('/' + binding_name(value) if value else ''))
+
     def update_bottom_items(self):
         if not hasattr(self, 'bottom_items'):
             return
@@ -252,10 +288,12 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
         if self.fixed_mode:
             return
         enabled = not self.gallery.pix.isNull()
-        for action in (self.fullscreen_action, self.fixed_action, self.reset_zoom_action, self.copy_clipboard_action):
+        for action in (self.fullscreen_action, self.fixed_action, self.reset_zoom_action, self.zoom_in_action, self.zoom_out_action, self.copy_clipboard_action):
             action.setEnabled(enabled)
+        for action in self.page_actions:
+            action.setEnabled(bool(self.pages))
         for shortcut in (self.fullscreen_shortcut, *self.enter_shortcuts):
-            shortcut.setEnabled(enabled or self.isFullScreen())
+            shortcut.setEnabled(enabled or self.isFullScreen() or self.video is not None)
 
     def update_resize_limits(self):
         if not hasattr(self, 'base_min_height'):
@@ -484,6 +522,10 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
     @Slot(int, int, QImage)
     def animation_frame(self, serial, index, image):
         return PlaybackMixin.animation_frame(self, serial, index, image)
+
+    def step_zoom(self, direction):
+        if not self.fixed_mode and not self.gallery.pix.isNull():
+            self.slider.setValue(self.slider.value() + direction * 10)
 
     def change_zoom(self, v):
         self.size.setText(f'{v}%')

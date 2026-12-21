@@ -6,7 +6,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QSettings, Qt
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QApplication
 from sfg import settings
 from sfg.models import Page
@@ -45,3 +46,106 @@ class WindowTests(unittest.TestCase):
             self.window.reload_current_folder()
             load.assert_called_once_with(str(self.root), refreshing=True,
                                          restore_page=page, restore_index=1)
+
+    def test_zoom_actions_and_limits(self):
+        w = self.window
+        self.assertFalse(w.zoom_in_action.isEnabled())
+        w.gallery.pix = QPixmap(10, 10)
+        w.update_image_actions()
+        self.assertTrue(w.zoom_in_action.isEnabled())
+        w.zoom_in_action.trigger()
+        self.assertEqual(w.slider.value(), 110)
+        w.zoom_out_action.trigger()
+        self.assertEqual(w.slider.value(), 100)
+        w.slider.setValue(495)
+        w.zoom_in_action.trigger()
+        self.assertEqual(w.slider.value(), 500)
+        w.slider.setValue(30)
+        w.zoom_out_action.trigger()
+        self.assertEqual(w.slider.value(), 25)
+        w.fixed_mode = True
+        try:
+            w.step_zoom(1)
+            self.assertEqual(w.slider.value(), 25)
+        finally:
+            w.fixed_mode = False
+
+    def test_arrow_actions_replace_fine_volume(self):
+        w = self.window
+        self.assertEqual(set(settings.VOLUME_KEYS), {Qt.Key.Key_Up, Qt.Key.Key_Down})
+        self.assertTrue(all(not a.isEnabled() for a in w.page_actions))
+        w.pages = [Page(self.root / 'a.png', 0, 1, 2, None),
+                   Page(self.root / 'b.png', 0, 2, 2, None)]
+        w.update_image_actions()
+        actions = {a.shortcut().toString(): a for a in w.page_actions}
+        with patch.object(w, 'show_page') as show:
+            actions['Right'].trigger()
+            show.assert_called_once_with(1)
+            show.reset_mock()
+            w.index = 1
+            actions['Left'].trigger()
+            show.assert_called_once_with(0)
+
+    def test_middle_mouse_panning_is_reserved(self):
+        prefs = self.window.settings
+        prefs.setValue('keys/pan', 'Mouse 4')
+        prefs.setValue('keys/zoom', 'Middle mouse button')
+        prefs.setValue('keys/vertical', 'Meta')
+        with patch.object(settings, 'QSettings', return_value=prefs):
+            self.window.init_settings()
+        self.assertNotIn('pan', self.window.bindings)
+        self.assertNotIn('Middle mouse button', settings.BUTTONS)
+        self.assertEqual(self.window.bindings['zoom'], settings.DEFAULTS['zoom'])
+        self.assertEqual(self.window.bindings['vertical'], 'Meta')
+
+    def test_rebind_navigation_and_play(self):
+        w = self.window
+        w.bindings.update(forward='Key:68', backward='Key:65', keyboard_play='Key:80', volume_up='Key:85')
+        w.refresh_navigation_shortcuts()
+        w.refresh_animation_shortcuts()
+        self.assertEqual([a.shortcut().toString() for a in w.page_actions], ['A', 'D'])
+        self.assertEqual(w.fullscreen_shortcut.key().toString(), 'P')
+        self.assertEqual(w.volume_shortcuts[0].key().toString(), 'U')
+        with patch.object(w, 'toggle_fullscreen') as fullscreen:
+            w.keyboard_play()
+            fullscreen.assert_called_once()
+        with patch.object(w, 'video', object()), patch.object(w, 'toggle_animation') as play:
+            w.keyboard_play()
+            play.assert_called_once()
+
+    def test_mouse_navigation_and_video_hit_area(self):
+        from PySide6.QtCore import QPointF, QEvent
+        from PySide6.QtGui import QMouseEvent
+        w = self.window
+        g = w.gallery
+        g.resize(300, 200)
+        g.pix = QPixmap(100, 100)
+        g.has_pages = True
+        steps, clicks = [], []
+        g.step.connect(steps.append)
+        g.videoClicked.connect(lambda: clicks.append(True))
+        def press(button, x, y):
+            pos = QPointF(x, y)
+            g.mousePressEvent(QMouseEvent(QEvent.Type.MouseButtonPress, pos, pos, button, button, Qt.KeyboardModifier.NoModifier))
+        # Avoid actual playback/navigation while testing the canvas signals.
+        g.step.disconnect(w.navigate_page)
+        g.videoClicked.disconnect(w.toggle_animation)
+        with patch.object(w, 'video', object()):
+            press(Qt.MouseButton.LeftButton, 150, 100)
+            press(Qt.MouseButton.LeftButton, 5, 100)
+            press(Qt.MouseButton.RightButton, 150, 100)
+            g.mouse_click_navigation = False
+            press(Qt.MouseButton.LeftButton, 5, 100)
+            press(Qt.MouseButton.RightButton, 150, 100)
+            press(Qt.MouseButton.LeftButton, 150, 100)
+            press(Qt.MouseButton.ForwardButton, 5, 100)
+            press(Qt.MouseButton.BackButton, 5, 100)
+        self.assertEqual(clicks, [True, True])
+        self.assertEqual(steps, [1, -1, 1, -1])
+
+    def test_new_binding_validation(self):
+        self.assertTrue(settings.valid_binding('forward', 'Key:' + str(int(Qt.Key.Key_F4))))
+        self.assertFalse(settings.valid_binding('forward', 'Key:' + str(int(Qt.Key.Key_F5))))
+        self.assertTrue(settings.valid_binding('mouse_forward', 'Mouse 5'))
+        self.assertFalse(settings.valid_binding('mouse_forward', 'Key:65'))
+        self.assertFalse(settings.valid_binding('keyboard_play', 'Mouse 4'))

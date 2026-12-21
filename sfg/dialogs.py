@@ -5,7 +5,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QPushButton, QVBoxLayout, QWidget
 from metadata import REPO, ROOT, enrich, load_info
-from sfg.settings import BUTTONS, KEY_NAMES, VOLUME_KEYS
+from sfg.settings import BUTTONS, KEY_NAMES, RESERVED
 from sfg.titlebar import TitleBar
 
 
@@ -151,7 +151,7 @@ class BindCapture(StyledDialog):
         if e.key() == Qt.Key.Key_Escape:
             self.reject()
             return
-        if e.key() in VOLUME_KEYS or e.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F11, Qt.Key.Key_F5):
+        if e.key() in RESERVED:
             return  # Reserved application shortcuts.
         if e.key() == Qt.Key.Key_Delete:
             self.value = ''

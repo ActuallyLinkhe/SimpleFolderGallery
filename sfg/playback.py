@@ -9,7 +9,6 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSizePolicy, QSl
 from contextlib import ExitStack
 from metadata import ROOT
 from sfg import media
-from sfg.settings import VOLUME_KEYS
 
 
 class AnimationSession(QObject):
@@ -144,11 +143,6 @@ class PlaybackMixin:
         playback.addWidget(self.volume_slider)
         self.update_volume_controls()
         self.volume_shortcuts = []
-        for key, delta in VOLUME_KEYS.items():
-            shortcut = QShortcut(QKeySequence(key), self)
-            shortcut.setAutoRepeat(True)
-            shortcut.activated.connect(lambda d=delta: self.set_volume(self.volume + d))
-            self.volume_shortcuts.append(shortcut)
         self.playback_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         layout.addWidget(self.playback_bar)
         self.playback_bar.hide()
@@ -161,6 +155,17 @@ class PlaybackMixin:
         self.refresh_animation_shortcuts()
 
     def refresh_animation_shortcuts(self):
+        for shortcut in self.volume_shortcuts:
+            shortcut.setEnabled(False)
+            shortcut.deleteLater()
+        self.volume_shortcuts = []
+        for key, delta in (('volume_up', 5), ('volume_down', -5)):
+            value = self.bindings[key]
+            if value:
+                shortcut = QShortcut(QKeySequence(int(value[4:])), self)
+                shortcut.setAutoRepeat(True)
+                shortcut.activated.connect(lambda d=delta: self.set_volume(self.volume + d))
+                self.volume_shortcuts.append(shortcut)
         for shortcut in self.animation_shortcuts:
             shortcut.setEnabled(False)
             shortcut.deleteLater()
@@ -400,6 +405,7 @@ class PlaybackMixin:
         self.timeline.blockSignals(False)
         self.time_label.setText('0:00 / 0:00')
         self.sync_playback_bar()
+        self.update_image_actions()
         player.setSource(QUrl.fromLocalFile(str(path)))
         player.play()
 

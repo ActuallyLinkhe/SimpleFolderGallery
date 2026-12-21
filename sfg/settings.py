@@ -13,7 +13,6 @@ MODIFIERS = {
 
 
 BUTTONS = {
-    'Middle mouse button': Qt.MouseButton.MiddleButton,
     'Mouse 4': Qt.MouseButton.BackButton,
     'Mouse 5': Qt.MouseButton.ForwardButton
 }
@@ -27,7 +26,28 @@ KEY_NAMES = {
 }
 
 
-DEFAULTS = {'zoom': 'Ctrl', 'pan': 'Middle mouse button', 'vertical': 'Shift', 'horizontal': 'Alt', 'play': 'Key:75', 'prev_frame': 'Key:74', 'next_frame': 'Key:76', 'mute': 'Key:77'}
+DEFAULTS = {'zoom': 'Ctrl', 'vertical': 'Shift', 'horizontal': 'Alt', 'play': 'Key:75', 'prev_frame': 'Key:74', 'next_frame': 'Key:76', 'mute': 'Key:77'}
+
+
+DEFAULTS.update(mouse_forward='Mouse 5', mouse_backward='Mouse 4',
+                forward=f'Key:{int(Qt.Key.Key_Right)}', backward=f'Key:{int(Qt.Key.Key_Left)}',
+                volume_up=f'Key:{int(Qt.Key.Key_Up)}', volume_down=f'Key:{int(Qt.Key.Key_Down)}',
+                keyboard_play=f'Key:{int(Qt.Key.Key_Space)}')
+RESERVED = {int(k) for k in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Escape,
+                            Qt.Key.Key_F1, Qt.Key.Key_F5, Qt.Key.Key_F9, Qt.Key.Key_F11)}
+MOUSE_NAV = ('mouse_forward', 'mouse_backward')
+KEYBOARD = ('forward', 'backward', 'volume_up', 'volume_down', 'keyboard_play',
+            'play', 'prev_frame', 'next_frame', 'mute')
+
+
+def valid_binding(k, value):
+    if not value:
+        return True
+    if k in MOUSE_NAV:
+        return value in BUTTONS
+    if value in BUTTONS or value in MODIFIERS:
+        return k not in KEYBOARD
+    return bool(re.fullmatch(r'Key:\d+', value)) and int(value[4:]) not in RESERVED
 
 
 def binding_name(value):
@@ -39,7 +59,8 @@ def binding_name(value):
     return value
 
 
-VOLUME_KEYS = {Qt.Key.Key_Up: 5, Qt.Key.Key_Down: -5, Qt.Key.Key_Right: 1, Qt.Key.Key_Left: -1}
+VOLUME_KEYS = {Qt.Key.Key_Up: 5, Qt.Key.Key_Down: -5}
+PAGE_KEYS = {Qt.Key.Key_Left: -1, Qt.Key.Key_Right: 1}
 
 
 class SettingsMixin:
@@ -51,15 +72,15 @@ class SettingsMixin:
         self.last_folder = self.settings.value('last_folder', self.recent[0] if self.recent else '', type=str)
         self.last_add_recent = self.settings.value('last_add_recent', True, type=bool)
         self.bindings = {k: self.settings.value('keys/' + k, v, type=str) for k, v in DEFAULTS.items()}
+        self.mouse_click_navigation = self.settings.value('keys/mouse_click_navigation', True, type=bool)
+        used = set()
+        # Existing bindings take priority over newly introduced defaults.
         for k, v in DEFAULTS.items():
             value = self.bindings[k]
-            if value in {f'Key:{int(key)}' for key in (
-                Qt.Key.Key_Space,
-                Qt.Key.Key_Return,
-                Qt.Key.Key_Enter,
-                Qt.Key.Key_F11, Qt.Key.Key_F5, *VOLUME_KEYS
-            )}:
-                self.bindings[k] = v
-                continue
-            if value and value not in BUTTONS and value not in MODIFIERS and not re.fullmatch(r'Key:\d+', value):
-                self.bindings[k] = v
+            if not valid_binding(k, value):
+                value = v
+            if value and value in used:
+                value = v if v not in used else ''
+            self.bindings[k] = value
+            if value:
+                used.add(value)

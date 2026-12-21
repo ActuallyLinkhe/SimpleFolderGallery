@@ -12,6 +12,7 @@ class Gallery(QWidget):
     step = Signal(int)
     zoomStep = Signal(int)
     openRequested = Signal()
+    videoClicked = Signal()
 
     def __init__(self):
         super().__init__()
@@ -28,6 +29,7 @@ class Gallery(QWidget):
         self.has_pages = False
         self.has_parent = False
         self.bindings = DEFAULTS.copy()
+        self.mouse_click_navigation = True
         self.held = set()
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -196,16 +198,28 @@ class Gallery(QWidget):
             return
         self.setFocus()
         if e.button() == Qt.MouseButton.LeftButton:
-            if self.has_pages:
+            w, h = self.dimensions()
+            self.clamp()
+            rect = QRectF((self.width() - w) / 2 + self.offset.x(),
+                          (self.height() - h) / 2 + self.offset.y(), w, h)
+            if getattr(self.window(), 'video', None) is not None and rect.contains(e.position()):
+                self.videoClicked.emit()
+            elif self.has_pages and self.mouse_click_navigation:
                 self.step.emit(1)
             e.accept()
             return
         if e.button() == Qt.MouseButton.RightButton:
-            if self.has_pages:
+            if self.has_pages and self.mouse_click_navigation:
                 self.step.emit(-1)
             e.accept()
             return
-        if self.active(self.bindings['pan'], e.modifiers(), e.buttons()):
+        for key, direction in (('mouse_forward', 1), ('mouse_backward', -1)):
+            if e.button() == BUTTONS.get(self.bindings[key]):
+                if self.has_pages:
+                    self.step.emit(direction)
+                e.accept()
+                return
+        if (e.buttons() & Qt.MouseButton.MiddleButton):
             self.drag = e.position()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             e.accept()
@@ -235,7 +249,7 @@ class Gallery(QWidget):
                 self.fixed_cursor(self.fixed_edges(e.position()))
             e.accept()
             return
-        if self.active(self.bindings['pan'], e.modifiers(), e.buttons()):
+        if (e.buttons() & Qt.MouseButton.MiddleButton):
             if self.drag is not None:
                 self.offset += e.position() - self.drag
                 self.clamp()
@@ -254,7 +268,7 @@ class Gallery(QWidget):
                 self.fixed_cursor(self.fixed_edges(e.position()))
             e.accept()
             return
-        if not self.active(self.bindings['pan'], e.modifiers(), e.buttons()):
+        if not (e.buttons() & Qt.MouseButton.MiddleButton):
             self.drag = None
             self.unsetCursor()
 

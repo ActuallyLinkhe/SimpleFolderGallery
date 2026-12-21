@@ -4,9 +4,11 @@ from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
+    QCheckBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -18,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 from sfg.dialogs import BindCapture, StyledDialog, notice
 from sfg.platform import protect_password
-from sfg.settings import DEFAULTS, binding_name
+from sfg.settings import DEFAULTS, binding_name, valid_binding
 
 
 class DialogMixin:
@@ -226,21 +228,45 @@ class DialogMixin:
             if prompt.exec():
                 values[k] = prompt.value
                 refresh()
-        for k, label in [
-            ('zoom', 'Zoom modifier'),
-            ('pan', 'Panning'),
-            ('vertical', 'Vertical panning modifier'),
-            ('horizontal', 'Horizontal panning modifier'),
-            ('play', 'Play / Pause'),
-            ('prev_frame', 'Previous animation frame'),
-            ('next_frame', 'Next frame'),
-            ('mute', 'Mute / Unmute')
-        ]:
+        def heading(text, separator=False):
+            if separator:
+                line = QFrame()
+                line.setFrameShape(QFrame.Shape.HLine)
+                line.setFrameShadow(QFrame.Shadow.Sunken)
+                form.addRow(line)
+            label = QLabel(text)
+            font = label.font()
+            font.setBold(True)
+            label.setFont(font)
+            form.addRow(label)
+
+        def add_binding(k, label):
             field = QPushButton()
             field.setMinimumWidth(150)
             field.clicked.connect(lambda checked=False, k=k: capture(k))
             form.addRow(label, field)
             fields[k] = field
+
+        heading('Mouse controls')
+        form.addRow('Panning', QLabel('Middle mouse button'))
+        add_binding('zoom', 'Scroll zoom modifier')
+        add_binding('vertical', 'Vertical panning modifier')
+        add_binding('horizontal', 'Horizontal panning modifier')
+        add_binding('mouse_forward', 'Forward')
+        add_binding('mouse_backward', 'Backward')
+        click_navigation = QCheckBox('Enable mouse click navigation')
+        click_navigation.setChecked(self.mouse_click_navigation)
+        form.addRow(click_navigation)
+        heading('Keyboard controls', separator=True)
+        for key, label in (('forward', 'Forward'), ('backward', 'Backward'),
+                           ('volume_up', 'Volume up'), ('volume_down', 'Volume down'),
+                           ('keyboard_play', 'Play / Pause')):
+            add_binding(key, label)
+        heading('Media playback', separator=True)
+        add_binding('play', 'Play / Pause')
+        add_binding('prev_frame', 'Previous animation frame')
+        add_binding('next_frame', 'Next frame')
+        add_binding('mute', 'Mute / Unmute')
         refresh()
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.RestoreDefaults)
         form.addRow(buttons)
@@ -249,11 +275,15 @@ class DialogMixin:
             if len(set(assigned)) != len(assigned):
                 notice(dialog, 'Keybinds', 'Choose distinct keys for each action.')
                 return
-            if any(values[k] and not values[k].startswith('Key:') for k in ('play', 'prev_frame', 'next_frame', 'mute')):
-                notice(dialog, 'Keybinds', 'Playback shortcuts require a keyboard key.')
+            if any(not valid_binding(k, v) for k, v in values.items()):
+                notice(dialog, 'Keybinds', 'Choose a keyboard key for keyboard controls and a side mouse button for mouse navigation.')
                 return
             self.bindings = values.copy()
             self.refresh_animation_shortcuts()
+            self.refresh_navigation_shortcuts()
+            self.mouse_click_navigation = click_navigation.isChecked()
+            self.gallery.mouse_click_navigation = self.mouse_click_navigation
+            self.settings.setValue('keys/mouse_click_navigation', self.mouse_click_navigation)
             self.gallery.bindings = self.bindings
             self.gallery.wheel = 0
             self.gallery.mode = None
@@ -263,6 +293,7 @@ class DialogMixin:
             dialog.accept()
         def restore():
             values.update(DEFAULTS)
+            click_navigation.setChecked(True)
             refresh()
         buttons.accepted.connect(save)
         buttons.rejected.connect(dialog.reject)
