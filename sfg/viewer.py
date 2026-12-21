@@ -25,6 +25,8 @@ class Gallery(QWidget):
         self.error = EMPTY_TEXT
         self.fixed_resize = None
         self.fixed = False
+        self.fixed_transparency = True
+        self.fixed_outline = False
         self.fullscreen = False
         self.has_pages = False
         self.has_parent = False
@@ -65,7 +67,14 @@ class Gallery(QWidget):
 
     def paintEvent(self, e):
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor('#000000' if self.fullscreen or self.fixed else '#171717'))
+        if self.fixed and self.fixed_transparency:
+            # Replace old frame pixels, including transparent animation areas.
+            # Alpha 1 keeps Windows layered-window mouse hit testing available.
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            p.fillRect(self.rect(), QColor(0, 0, 0, 1))
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        else:
+            p.fillRect(self.rect(), QColor('#000000' if self.fullscreen and not self.fixed else '#171717'))
         if self.pix.isNull():
             if self.fullscreen:
                 return
@@ -86,6 +95,19 @@ class Gallery(QWidget):
             self.pix,
             QRectF(self.pix.rect())
         )
+
+        if self.fixed and self.fixed_outline:
+            # Draw inside the viewport without changing its geometry.
+            p.setPen(QColor(0, 0, 0))
+            p.drawRect(self.rect().adjusted(0, 0, -1, -1))
+            p.setPen(QColor(255, 255, 255))
+            p.drawRect(self.rect().adjusted(1, 1, -2, -2))
+
+    def set_fixed_outline(self, visible):
+        visible = bool(visible and self.fixed)
+        if self.fixed_outline != visible:
+            self.fixed_outline = visible
+            self.update()
 
     def resizeEvent(self, e):
         self.clamp()
@@ -126,6 +148,8 @@ class Gallery(QWidget):
 
     def keyPressEvent(self, e):
         if self.fixed:
+            if e.key() == Qt.Key.Key_Control:
+                self.set_fixed_outline(True)
             e.accept()
             return
         self.held.add(KEY_NAMES.get(e.key(),f'Key:{e.key()}'))
@@ -133,6 +157,8 @@ class Gallery(QWidget):
 
     def keyReleaseEvent(self, e):
         if self.fixed:
+            if e.key() == Qt.Key.Key_Control and not e.isAutoRepeat():
+                self.set_fixed_outline(False)
             e.accept()
             return
         if not e.isAutoRepeat():
@@ -140,6 +166,7 @@ class Gallery(QWidget):
         e.accept()
 
     def focusOutEvent(self, e):
+        self.set_fixed_outline(False)
         self.held.clear()
         self.drag = None
         self.fixed_resize = None

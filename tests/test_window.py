@@ -29,6 +29,48 @@ class WindowTests(unittest.TestCase):
         self.addCleanup(self.window.pool.shutdown)
         self.addCleanup(self.window.close)
 
+    def test_fixed_transparency_background_state(self):
+        w = self.window
+        self.assertTrue(w.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground))
+        self.assertTrue(w.viewer_root.autoFillBackground())
+        w.gallery.pix = QPixmap(40, 40)
+        w.gallery.pix.fill(Qt.GlobalColor.transparent)
+        w.toggle_fixed()
+        try:
+            self.assertTrue(w.gallery.fixed)
+            self.assertFalse(w.viewer_root.autoFillBackground())
+            self.assertIn('transparent', w.frame.styleSheet())
+        finally:
+            w.toggle_fixed()
+        self.assertFalse(w.gallery.fixed)
+        self.assertTrue(w.viewer_root.autoFillBackground())
+        self.assertNotIn('transparent', w.frame.styleSheet())
+
+    def test_fixed_transparency_option(self):
+        w = self.window
+        self.assertTrue(w.fixed_transparency_action.isChecked())
+        w.fixed_transparency_action.setChecked(False)
+        self.assertFalse(w.gallery.fixed_transparency)
+        self.assertFalse(w.settings.value('fixed_transparency', type=bool))
+        w.fixed_transparency_action.setChecked(True)
+        self.assertTrue(w.gallery.fixed_transparency)
+        self.assertTrue(w.settings.value('fixed_transparency', type=bool))
+
+    def test_fixed_outline_control(self):
+        from PySide6.QtCore import QEvent
+        from PySide6.QtGui import QKeyEvent
+        g = self.window.gallery
+        g.fixed = True
+        press = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Control, Qt.KeyboardModifier.ControlModifier)
+        release = QKeyEvent(QEvent.Type.KeyRelease, Qt.Key.Key_Control, Qt.KeyboardModifier.NoModifier)
+        g.keyPressEvent(press)
+        self.assertTrue(g.fixed_outline)
+        g.keyReleaseEvent(release)
+        self.assertFalse(g.fixed_outline)
+        g.fixed = False
+        g.keyPressEvent(press)
+        self.assertFalse(g.fixed_outline)
+
     def test_empty_window_and_reload_shortcut(self):
         self.assertEqual(self.window.windowTitle(), 'Simple Folder Gallery')
         self.assertFalse(self.window.reload_folder_action.isEnabled())

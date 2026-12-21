@@ -39,6 +39,9 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
     def __init__(self, launch_image=None):
         super().__init__()
         self.fixed_mode = False
+        # Qt requires the alpha-capable native surface before the first show.
+        # Normal and fullscreen modes still paint opaque backgrounds.
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setWindowTitle('Simple Folder Gallery')
         self.resize(500, 500)
         self.pages = []
@@ -72,10 +75,12 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
         root = QWidget()
         root.setObjectName("galleryRoot")
         root.setAutoFillBackground(True)
+        self.viewer_root = root
         layout = QVBoxLayout(root)
         layout.setContentsMargins(8, 8, 8, 8)
         self.viewer_layout = layout
         self.gallery = Gallery()
+        self.gallery.fixed_transparency = self.settings.value('fixed_transparency', True, type=bool)
         self.gallery.bindings = self.bindings
         self.gallery.mouse_click_navigation = self.mouse_click_navigation
         self.gallery.videoClicked.connect(self.toggle_animation)
@@ -204,6 +209,11 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
         reload.setCheckable(True)
         reload.setChecked(self.settings.value('reload', False, type=bool))
         reload.toggled.connect(lambda v: self.settings.setValue('reload', v))
+        self.fixed_transparency_action = settings.addAction('Transparent background in Fixed Image mode')
+        self.fixed_transparency_action.setCheckable(True)
+        self.fixed_transparency_action.setChecked(self.gallery.fixed_transparency)
+        self.fixed_transparency_action.toggled.connect(self.set_fixed_transparency)
+        self.addAction(self.fixed_transparency_action)
         self.keybinds_action = settings.addAction('Keybinds…', self.keybinds)
         settings.addAction('Clear saved PDF passwords…', self.clear_pdf_passwords)
         settings.addSeparator()
@@ -338,10 +348,17 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
                          available.y() + (available.height() - h) // 2, w, h)
         self.gallery.update()
 
+    def set_fixed_transparency(self, enabled):
+        self.settings.setValue('fixed_transparency', enabled)
+        self.gallery.fixed_transparency = enabled
+        self.gallery.update()
+
     def toggle_fixed(self):
         if self.fixed_mode:
             self.fixed_mode = False
             self.gallery.fixed = False
+            self.gallery.set_fixed_outline(False)
+            self.viewer_root.setAutoFillBackground(True)
             self.update_fixed_stacking(False)
             if sys.platform == 'win32':
                 self.enable_native_resize()
@@ -397,6 +414,8 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
         self.fixed_mode = True
         self.sync_playback_bar()
         self.gallery.fixed = True
+        self.gallery.set_fixed_outline(bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier))
+        self.viewer_root.setAutoFillBackground(False)
         self.gallery.offset = QPointF()
         self.gallery.drag = None
         self.gallery.held.clear()
@@ -456,13 +475,14 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
     def sync_frame(self):
         inset = 0 if self.fixed_mode or self.isMaximized() or self.isFullScreen() else 1
         self.frame_layout.setContentsMargins(inset, inset, inset, inset)
-        color = '#626262' if self.isActiveWindow() else '#3c3c3c'
+        color = 'transparent' if self.fixed_mode else ('#626262' if self.isActiveWindow() else '#3c3c3c')
         self.frame.setStyleSheet('QWidget#windowFrame { background-color: ' + color + '; }')
 
     def changeEvent(self, event):
         super().changeEvent(event)
         if self.fixed_mode and event.type() == QEvent.Type.ActivationChange:
             self.update_fixed_stacking(self.isActiveWindow())
+            self.gallery.set_fixed_outline(self.isActiveWindow() and bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier))
         if hasattr(self, 'title_bar'):
             self.title_bar.sync_state()
             self.sync_frame()

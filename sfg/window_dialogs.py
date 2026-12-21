@@ -180,6 +180,7 @@ class DialogMixin:
         click_navigation.setChecked(self.mouse_click_navigation)
         form.addRow(click_navigation)
         heading('Keyboard controls', separator=True)
+        form.addRow('Show Fixed Image border', QLabel('Ctrl'))
         for key, label in (('forward', 'Forward'), ('backward', 'Backward'),
                            ('volume_up', 'Volume up'), ('volume_down', 'Volume down'),
                            ('keyboard_play', 'Play / Pause')):
