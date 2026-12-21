@@ -134,7 +134,7 @@ Bug reports, suggestions and pull requests are welcome. When reporting a problem
 
 ### Commit messages
 
-Release changelogs are automatically generated from commit messages. When possible, append one of the following suffixes to your commit message to help categorize changes:
+Release changelogs are automatically generated from commit messages. When possible, append one of the following suffixes to the commit title or to individual lines in the commit description to help categorize changes:
 
 | Suffix | Category |
 | --- | --- |
@@ -149,7 +149,19 @@ Release changelogs are automatically generated from commit messages. When possib
 
 For example: `Added new feature [feat]`
 
-Suffixes are case-insensitive and optional. Commits without a recognized suffix are listed under **Other changes** in the release changelog.
+A commit description can contain multiple changes, each on its own line:
+
+```text
+Improved media handling [refactor]
+
+Added a new feature [feat]
+Fixed a playback issue [fix]
+Reduced loading time [perf]
+```
+
+The title and each description line ending in a recognized suffix are listed separately in the changelog, linked to the same commit. Untagged description lines are ignored. Suffixes are case-insensitive and optional; titles without a recognized suffix are listed under **Other changes**. `[skip]` excludes only the line it is appended to.
+
+A `[feat]` suffix in either the title or a description line triggers a minor version increment for official releases unless a major increment is requested.
 
 ## License
 

@@ -72,6 +72,39 @@ def build():
     print(info)
 
 
+SUFFIX = re.compile(r'\s*\[(feat|fix|perf|refactor|docs|build|ci|skip)\]\s*$', re.I)
+
+
+def commit_messages(revision):
+    # NUL delimiters preserve multiline bodies and tabs in commit messages.
+    raw = subprocess.check_output(['git', 'log', '-z', '--format=%H%x00%s%x00%b', revision], encoding='utf-8')
+    fields = raw.split('\0')
+    if fields[-1] == '':
+        fields.pop()
+    if len(fields) % 3:
+        raise ValueError('Unexpected git log format')
+    return zip(fields[::3], fields[1::3], fields[2::3])
+
+
+def message_entries(subject, body):
+    for index, line in enumerate([subject, *body.splitlines()]):
+        match = SUFFIX.search(line)
+        if not match and index:
+            continue
+        key = match.group(1).lower() if match else 'other'
+        if key == 'skip':
+            continue
+        text = line[:match.start()].strip() if match else line.strip()
+        if index and not text:
+            continue
+        yield key, text or '(No subject)'
+
+
+def has_feature(revision):
+    return any(key == 'feat' for _, subject, body in commit_messages(revision)
+               for key, _ in message_entries(subject, body))
+
+
 def changelog(previous, sha, tag):
     base = f'https://github.com/{REPO}'
     revision = f'{tag_commit(previous)}..{sha}' if previous else sha
@@ -79,16 +112,10 @@ def changelog(previous, sha, tag):
                   'refactor':'Code improvements','docs':'Documentation','build':'Build and compilation',
                   'ci':'GitHub Actions','other':'Other changes'}
     entries = {k: [] for k in categories}
-    for line in run('git','log','--format=%H%x09%s',revision).splitlines():
-        commit, subject = line.split('\t',1)
-        match = re.search(r'\s*\[(feat|fix|perf|refactor|docs|build|ci|skip)\]\s*$',subject,re.I)
-        key = match.group(1).lower() if match else 'other'
-        if key == 'skip':
-            continue
-        if match:
-            subject = subject[:match.start()].strip()
-        subject = re.sub(r'([\\`*_{}\[\]<>])',r'\\\1',subject or '(No subject)')
-        entries[key].append(f'- {subject} ([{commit[:7]}]({base}/commit/{commit}))')
+    for commit, subject, body in commit_messages(revision):
+        for key, text in message_entries(subject, body):
+            text = re.sub(r'([\\`*_{}\[\]<>])', r'\\\1', text)
+            entries[key].append(f'- {text} ([{commit[:7]}]({base}/commit/{commit}))')
     notes = ["## What's changed", '']
     for key, heading in categories.items():
         if entries[key]:
@@ -138,4 +165,7 @@ def publish():
 
 
 if __name__ == '__main__':
-    {'build':build,'publish':publish}[sys.argv[1]]()
+    if sys.argv[1] == 'changelog':
+        changelog(os.environ['PREVIOUS_RELEASE'], os.environ['GITHUB_SHA'], os.environ['RELEASE_TAG'])
+    else:
+        {'build':build,'publish':publish}[sys.argv[1]]()

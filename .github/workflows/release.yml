@@ -40,6 +40,9 @@ jobs:
           import os
           import re
           import subprocess
+          import sys
+          sys.path.insert(0, ".github/workflows")
+          from release_tools import has_feature
 
           def run(*args):
               return subprocess.check_output(args, encoding="utf-8").strip()
@@ -59,10 +62,9 @@ jobs:
               if not int(run("git", "rev-list", "--count", revision)):
                   raise SystemExit(f"No new commits since {previous}. Release cancelled.")
               x, y, z = map(int, pattern.fullmatch(previous).groups())
-              subjects = run("git", "log", "--format=%s", revision).splitlines()
               if os.environ["MAJOR_BUMP"].lower() == "true":
                   x, y, z = x + 1, 0, 0
-              elif any(re.search(r"\[feat\]\s*$", subject, re.I) for subject in subjects):
+              elif has_feature(revision):
                   y, z = y + 1, 0
               else:
                   z += 1
@@ -94,55 +96,7 @@ jobs:
         run: python -m PyInstaller --clean --noconfirm SimpleFolderGallery.spec
 
       - name: Generate changelog
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          @'
-          import os
-          import re
-          import subprocess
-          from pathlib import Path
-
-          def run(*args):
-              return subprocess.check_output(args, encoding="utf-8").strip()
-
-          repo = os.environ["GITHUB_REPOSITORY"]
-          sha = os.environ["GITHUB_SHA"]
-          tag = os.environ["RELEASE_TAG"]
-          base = f"https://github.com/{repo}"
-          previous = os.environ["PREVIOUS_RELEASE"]
-          revision = f"refs/tags/{previous}..{sha}" if previous else sha
-          categories = {
-              "feat": "New features", "fix": "Bug fixes",
-              "perf": "Performance improvements", "refactor": "Code improvements",
-              "docs": "Documentation", "build": "Build and compilation",
-              "ci": "GitHub Actions", "other": "Other changes",
-          }
-          entries = {key: [] for key in categories}
-          for line in run("git", "log", "--format=%H%x09%s", revision).splitlines():
-              commit, subject = line.split("\t", 1)
-              match = re.search(r"\s*\[(feat|fix|perf|refactor|docs|build|ci|skip)\]\s*$", subject, re.I)
-              key = match.group(1).lower() if match else "other"
-              if key == "skip":
-                  continue
-              if match:
-                  subject = subject[:match.start()].strip()
-              subject = re.sub(r"([\\`*_{}\[\]<>])", r"\\\1", subject or "(No subject)")
-              entries[key].append(f"- {subject} ([{commit[:7]}]({base}/commit/{commit}))")
-          notes = ["## What's changed", ""]
-          for key, heading in categories.items():
-              if entries[key]:
-                  notes.extend([f"### {heading}", *entries[key], ""])
-          if not any(entries.values()):
-              notes.extend(["No changelog entries.", ""])
-          if previous:
-              notes.append(f"**Full changelog:** [{previous}...{tag}]({base}/compare/{previous}...{tag})")
-          else:
-              notes.append(f"**Commit history:** [{tag}]({base}/commits/{tag})")
-          Path("release-notes.md").write_text("\n".join(notes) + "\n", encoding="utf-8")
-          '@ | python -
-          if ($LASTEXITCODE -ne 0) { throw "Changelog generation failed." }
+        run: python .github/workflows/release_tools.py changelog
 
       - name: Create release
         uses: softprops/action-gh-release@v2

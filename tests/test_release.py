@@ -30,3 +30,47 @@ class ReleaseTests(unittest.TestCase):
 
     def test_series(self):
         self.assertEqual(release.series(entry('v20.3.422r')), 'v20.3.422')
+
+    def test_description_entries(self):
+        self.assertEqual(list(release.message_entries('Title [refactor]',
+            'New feature [FEAT]\nFix [fix]  \nDetails\nIgnore [skip]\nUnknown [foo]\nNot final [perf] text')),
+            [('refactor', 'Title'), ('feat', 'New feature'), ('fix', 'Fix')])
+
+    def test_title_fallback_and_skip(self):
+        self.assertEqual(list(release.message_entries('Title', 'Details')), [('other', 'Title')])
+        self.assertEqual(list(release.message_entries('Title [skip]', 'Fix [fix]')), [('fix', 'Fix')])
+
+    def test_real_git_messages_and_changelog(self):
+        import os
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as directory:
+            old = os.getcwd()
+            try:
+                os.chdir(directory)
+                def git(*args):
+                    return subprocess.check_output(['git', *args], encoding='utf-8').strip()
+                git('init', '-q')
+                git('config', 'user.name', 'Test')
+                git('config', 'user.email', 'test@example.com')
+                git('commit', '--allow-empty', '-qm', 'Base')
+                git('tag', 'v1.0.0r')
+                git('commit', '--allow-empty', '-qm', 'Title [skip]', '-m', 'New *feature* [feat]\nFix [FIX]\nIgnored')
+                sha = git('rev-parse', 'HEAD')
+                git('commit', '--allow-empty', '-qm', 'Plain title')
+                head = git('rev-parse', 'HEAD')
+                self.assertTrue(release.has_feature('v1.0.0r..HEAD'))
+                self.assertFalse(release.has_feature(sha + '..HEAD'))
+                with patch.object(release, 'REPO', 'owner/repo'):
+                    release.changelog('v1.0.0r', head, 'v1.1.0r')
+                notes = Path('release-notes.md').read_text(encoding='utf-8')
+                self.assertIn('### New features\n- New \\*feature\\*', notes)
+                self.assertIn('### Bug fixes\n- Fix', notes)
+                self.assertIn('### Other changes\n- Plain title', notes)
+                self.assertEqual(notes.count('/commit/' + sha), 2)
+                self.assertNotIn('Ignored', notes)
+                self.assertNotIn('Title [skip]', notes)
+                self.assertNotIn('- Base', notes)
+            finally:
+                os.chdir(old)
