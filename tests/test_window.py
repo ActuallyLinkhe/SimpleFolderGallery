@@ -194,11 +194,14 @@ class WindowTests(unittest.TestCase):
     def test_default_space_behavior(self):
         w = self.window
         self.assertEqual(w.fullscreen_shortcut.key(), QKeySequence(Qt.Key.Key_Space))
-        with patch.object(w, 'toggle_fullscreen') as fullscreen, patch.object(w, 'toggle_animation') as playback:
+        with patch.object(w, 'toggle_fullscreen') as fullscreen:
             w.keyboard_play()
-            fullscreen.assert_not_called()
-            playback.assert_not_called()
-            with patch.object(w, 'video', object()):
+            with patch.object(w, 'animation_durations', [100, 100]), patch.object(w, 'animation_playing', True), patch.object(w, 'update_play_button'), patch.object(w, 'resume_animation_timer'):
                 w.keyboard_play()
-            playback.assert_called_once()
+                self.assertFalse(w.animation_playing)
+                w.keyboard_play()
+                self.assertTrue(w.animation_playing)
+            with patch.object(w, 'video', object()), patch.object(w, 'toggle_animation') as playback:
+                w.keyboard_play()
+                playback.assert_called_once()
             fullscreen.assert_not_called()

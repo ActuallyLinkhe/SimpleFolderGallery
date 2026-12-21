@@ -257,10 +257,7 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
             QTimer.singleShot(0, lambda: self.load_folder(self.last_folder, startup=True, add_recent=self.last_add_recent))
 
     def keyboard_play(self):
-        if self.fixed_mode:
-            return
-        if self.video is not None:
-            self.toggle_animation()
+        self.toggle_animation()
 
     def refresh_navigation_shortcuts(self):
         for action, key in zip(self.page_actions, ('backward', 'forward')):
