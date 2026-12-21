@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListView,
     QListWidget,
     QListWidgetItem,
     QPushButton,
@@ -20,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 from sfg.dialogs import BindCapture, StyledDialog, notice
 from sfg.platform import protect_password
+from sfg.search import SearchModel, folder_rows, file_rows
 from sfg.settings import DEFAULTS, binding_name, valid_binding
 
 
@@ -51,169 +53,89 @@ class DialogMixin:
         if dialog.exec():
             self.show_page((start if scope.currentIndex() == 0 else 0) + page.value() - 1)
 
-    def choose_folder(self):
+    def _search_dialog(self, files):
         if not self.pages:
             return
-        dialog = StyledDialog(self, 'Folders')
-        dialog.resize(460, 420)
+        dialog = StyledDialog(self, 'Files' if files else 'Folders')
+        dialog.resize(650, 460) if files else dialog.resize(460, 420)
         layout = QVBoxLayout(dialog.body)
+        scope = None
+        if files:
+            scope_row = QHBoxLayout()
+            scope_row.addWidget(QLabel('Folder:'))
+            scope = QComboBox()
+            scope.addItem('Entire collection', -1)
+            for group, (name, _) in enumerate(self.folder_entries):
+                scope.addItem(name, group)
+            scope_row.addWidget(scope, 1)
+            layout.addLayout(scope_row)
         search = QLineEdit()
-        search.setPlaceholderText("Search folders…")
+        search.setPlaceholderText('Search filenames…' if files else 'Search folders…')
         search.setClearButtonEnabled(True)
         layout.addWidget(search)
-        listing = QListWidget()
-        listing.setTextElideMode(Qt.TextElideMode.ElideRight)
-        listing.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        listing.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        layout.addWidget(listing)
-        for name, index in self.folder_entries:
-            item = QListWidgetItem(name)
-            item.setToolTip(name)
-            item.setData(Qt.ItemDataRole.UserRole, index)
-            listing.addItem(item)
-        listing.setCurrentRow(self.pages[self.index].group)
-        listing.scrollToItem(listing.currentItem())
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        layout.addWidget(buttons)
-        ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
-
-        def update_ok():
-            item = listing.currentItem()
-            ok.setEnabled(item is not None and not item.isHidden())
-
-        def filter_folders(text):
-            query = text.strip().casefold()
-            current = listing.currentItem()
-            first = None
-            for row in range(listing.count()):
-                item = listing.item(row)
-                matches = query in item.text().casefold()
-                item.setHidden(not matches)
-                if matches and first is None:
-                    first = item
-            if current is None or current.isHidden():
-                listing.setCurrentItem(first)
-                if first is None:
-                    listing.setCurrentRow(-1)
-            if listing.currentItem() is not None:
-                listing.scrollToItem(listing.currentItem())
-            update_ok()
-
-        search.textChanged.connect(filter_folders)
-        listing.currentItemChanged.connect(lambda *_: update_ok())
-        update_ok()
-        search.setFocus()
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        listing.itemDoubleClicked.connect(lambda _: dialog.accept())
-        if dialog.exec() and listing.currentItem() and not listing.currentItem().isHidden():
-            self.show_page(listing.currentItem().data(Qt.ItemDataRole.UserRole))
-            self.gallery.setFocus()
-
-    def choose_file(self):
-        if not self.pages:
-            return
-        dialog = StyledDialog(self, 'Files')
-        dialog.resize(650, 460)
-        layout = QVBoxLayout(dialog.body)
-        scope_row = QHBoxLayout()
-        scope_row.addWidget(QLabel('Folder:'))
-        scope = QComboBox()
-        scope.addItem('Entire collection', -1)
-        for group, (name, _) in enumerate(self.folder_entries):
-            scope.addItem(name, group)
-        scope_row.addWidget(scope, 1)
-        layout.addLayout(scope_row)
-        search = QLineEdit()
-        search.setPlaceholderText('Search filenames…')
-        search.setClearButtonEnabled(True)
-        layout.addWidget(search)
-        listing = QListWidget()
+        listing = QListView()
+        listing.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         listing.setTextElideMode(Qt.TextElideMode.ElideRight)
         listing.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         listing.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         listing.setUniformItemSizes(True)
         layout.addWidget(listing, 1)
+        rows = file_rows(self.pages, self.folder_entries) if files else folder_rows(self.folder_entries)
+        model = SearchModel(rows, listing)
+        listing.setModel(model)
         role = Qt.ItemDataRole.UserRole
-        rows = []
-        for index, page_info in enumerate(self.pages):
-            path, group, pdf_page = page_info.path, page_info.group, page_info.pdf_page
-            if pdf_page not in (None, 0):
-                continue
-            folder = self.folder_entries[group][0]
-            item = QListWidgetItem(f'{path.name} — {folder} — #{index + 1}')
-            item.setToolTip(f'{path}\nOverall page: {index + 1}')
-            item.setData(role, index)
-            listing.addItem(item)
-            rows.append((item, group, path.name.casefold()))
-        current_path = self.pages[self.index].path
-        for item, _, _ in rows:
-            if self.pages[item.data(role)].path == current_path:
-                listing.setCurrentItem(item)
-                break
+        page = self.pages[self.index]
+        initial = next((row.page for row in rows if self.pages[row.page].path == page.path), None) if files else self.folder_entries[page.group][1]
+        listing.setCurrentIndex(model.index_for_page(initial))
         footer = QHBoxLayout()
         count = QLabel()
-        footer.addWidget(count)
-        footer.addStretch(1)
+        if files:
+            footer.addWidget(count)
+            footer.addStretch(1)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         footer.addWidget(buttons)
         layout.addLayout(footer)
         ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        ok.setDefault(True)
+        if files:
+            ok.setDefault(True)
 
         def update_ok():
-            item = listing.currentItem()
-            ok.setEnabled(item is not None and not item.isHidden())
+            ok.setEnabled(listing.currentIndex().isValid())
 
-        def filter_files():
-            query = search.text().strip().casefold()
-            group = scope.currentData()
-            current = listing.currentItem()
-            first = None
-            matches = 0
-            listing.setUpdatesEnabled(False)
-            try:
-                for item, file_group, filename in rows:
-                    # A physical folder includes PDFs stored directly inside it;
-                    # a virtual PDF folder matches only that document.
-                    matches_scope = group == -1 or group == file_group
-                    if not matches_scope:
-                        scope_page = self.pages[self.folder_entries[group][1]]
-                        file_path = self.pages[item.data(role)].path
-                        matches_scope = scope_page.pdf_page is None and file_path.parent == scope_page.path.parent
-                    visible = matches_scope and query in filename
-                    item.setHidden(not visible)
-                    if visible:
-                        matches += 1
-                        if first is None:
-                            first = item
-                if current is None or current.isHidden():
-                    if first is None:
-                        listing.setCurrentRow(-1)
-                    else:
-                        listing.setCurrentItem(first)
-                if listing.currentItem() is not None:
-                    listing.scrollToItem(listing.currentItem())
-            finally:
-                listing.setUpdatesEnabled(True)
-            count.setText(f'{matches} of {len(rows)} files')
+        def filter_results():
+            current = listing.currentIndex().data(role)
+            model.filter(search.text(), scope.currentData() if files else -1)
+            selected = model.index_for_page(current)
+            if not selected.isValid():
+                selected = model.index(0, 0)
+            listing.setCurrentIndex(selected)
+            if selected.isValid():
+                listing.scrollTo(selected)
+            count.setText(f'{model.rowCount()} of {len(rows)} files')
             update_ok()
 
         def accept_selection():
-            if ok.isEnabled():
+            if listing.currentIndex().isValid():
                 dialog.accept()
 
-        scope.currentIndexChanged.connect(lambda _: filter_files())
-        search.textChanged.connect(lambda _: filter_files())
-        listing.currentItemChanged.connect(lambda *_: update_ok())
+        search.textChanged.connect(lambda _: filter_results())
+        if files:
+            scope.currentIndexChanged.connect(lambda _: filter_results())
+        listing.selectionModel().currentChanged.connect(lambda *_: update_ok())
         buttons.accepted.connect(accept_selection)
         buttons.rejected.connect(dialog.reject)
-        listing.itemDoubleClicked.connect(lambda _: accept_selection())
-        filter_files()
+        listing.doubleClicked.connect(lambda _: accept_selection())
+        filter_results()
         search.setFocus()
-        if dialog.exec() and listing.currentItem() and not listing.currentItem().isHidden():
-            self.show_page(listing.currentItem().data(role))
+        if dialog.exec() and listing.currentIndex().isValid():
+            self.show_page(listing.currentIndex().data(role))
             self.gallery.setFocus()
+
+    def choose_folder(self):
+        self._search_dialog(False)
+
+    def choose_file(self):
+        self._search_dialog(True)
 
     def keybinds(self):
         dialog = StyledDialog(self, 'Keybinds')
