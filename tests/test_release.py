@@ -74,3 +74,26 @@ class ReleaseTests(unittest.TestCase):
                 self.assertNotIn('- Base', notes)
             finally:
                 os.chdir(old)
+
+    def test_dual_distribution_artifact(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            expected = {'version': 'v1.0.0-01b', 'commit': 'abc'}
+            (root / 'artifact-info.json').write_text(json.dumps(expected))
+            dist = root / 'dist'
+            dist.mkdir()
+            standalone = dist / 'Simple Folder Gallery.exe'
+            setup = dist / 'Simple Folder Gallery Setup.exe'
+            with self.assertRaises(RuntimeError):
+                release.validate_artifact(root, expected)
+            standalone.write_bytes(b'exe')
+            self.assertFalse(release.validate_artifact(root, expected))
+            setup.touch()
+            with self.assertRaises(RuntimeError):
+                release.validate_artifact(root, expected)
+            setup.write_bytes(b'setup')
+            self.assertTrue(release.validate_artifact(root, expected))
+            with self.assertRaises(RuntimeError):
+                release.validate_artifact(root, {'version': 'wrong'})

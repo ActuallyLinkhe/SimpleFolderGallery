@@ -7,6 +7,8 @@ on:
       - 'LICENSE'
       - 'README.md'
       - 'build.bat'
+      - 'build_installer.bat'
+      - 'build_portable.bat'
       - 'install_dependencies.bat'
 permissions:
   contents: read
@@ -31,16 +33,23 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: python -m unittest discover -s tests -v
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup installation failed." }
+
       - name: Build
         env:
           GALLERY_VERSION: ${{ env.BUILD_VERSION }}
           GH_TOKEN: ${{ github.token }}
-        run: python -m PyInstaller --clean --noconfirm SimpleFolderGallery.spec
+        run: python build_pipeline.py both
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.BUILD_VERSION }}
           path: |
             dist/Simple Folder Gallery.exe
+            dist/Simple Folder Gallery Setup.exe
             artifact-info.json
           retention-days: 7
           if-no-files-found: error

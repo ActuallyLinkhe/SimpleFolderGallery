@@ -4,6 +4,8 @@ from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication
 from sfg.dialogs import application_icon
 from sfg.window import Window
+from sfg.update_dialog import UpdateChecker
+from PySide6.QtCore import QTimer
 
 
 def main():
@@ -29,6 +31,8 @@ def main():
     app.setPalette(palette)
     window = Window(sys.argv[1] if len(sys.argv) > 1 else None)
     window.show()
+    checker = UpdateChecker(window)
+    QTimer.singleShot(0, checker.start)
     try:
         exit_code = app.exec()
     finally:

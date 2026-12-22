@@ -209,6 +209,11 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
         reload.setCheckable(True)
         reload.setChecked(self.settings.value('reload', False, type=bool))
         reload.toggled.connect(lambda v: self.settings.setValue('reload', v))
+        self.update_check_action = settings.addAction('Check for updates on startup')
+        self.update_check_action.setCheckable(True)
+        self.update_check_action.setChecked(self.settings.value('updates/enabled', True, type=bool))
+        self.update_check_action.toggled.connect(lambda v: self.settings.setValue('updates/enabled', v))
+        self.addAction(self.update_check_action)
         self.fixed_transparency_action = settings.addAction('Transparent background in Fixed Image mode')
         self.fixed_transparency_action.setCheckable(True)
         self.fixed_transparency_action.setChecked(self.gallery.fixed_transparency)
@@ -262,7 +267,7 @@ class Window(QMainWindow, PlaybackMixin, CacheMixin, PlatformMixin, DialogMixin,
         if saved_geometry is not None:
             self.restoreGeometry(saved_geometry)
         if launch_image:
-            QTimer.singleShot(0, lambda: self.open_image(launch_image))
+            QTimer.singleShot(0, lambda: self.open_launch_path(launch_image))
         elif reload.isChecked() and self.last_folder:
             QTimer.singleShot(0, lambda: self.load_folder(self.last_folder, startup=True, add_recent=self.last_add_recent))
 

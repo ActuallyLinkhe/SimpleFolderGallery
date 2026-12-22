@@ -80,6 +80,12 @@ class FolderMixin:
                 return path
         return None
 
+    def open_launch_path(self, path):
+        if Path(path).is_dir():
+            self.load_folder(path, add_recent=False)
+        else:
+            self.open_image(path)
+
     def open_image(self, path):
         image = Path(os.path.abspath(path))
         if not media.can_open_media(image):

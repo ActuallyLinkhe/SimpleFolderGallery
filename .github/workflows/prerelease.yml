@@ -29,6 +29,8 @@ jobs:
           target_commitish: ${{ env.PUBLISH_SHA }}
           prerelease: true
           make_latest: false
-          files: downloaded/dist/Simple Folder Gallery.exe
+          files: |
+            downloaded/dist/Simple Folder Gallery.exe
+            downloaded/dist/Simple Folder Gallery Setup.exe
           body_path: release-notes.md
           fail_on_unmatched_files: true

@@ -29,6 +29,15 @@ class WindowTests(unittest.TestCase):
         self.addCleanup(self.window.pool.shutdown)
         self.addCleanup(self.window.close)
 
+    def test_launch_path_dispatch(self):
+        with patch.object(self.window, "load_folder") as folder, patch.object(self.window, "open_image") as image:
+            self.window.open_launch_path(str(self.root))
+            folder.assert_called_once_with(str(self.root), add_recent=False)
+            image.assert_not_called()
+            target = str(self.root / "image 1.png")
+            self.window.open_launch_path(target)
+            image.assert_called_once_with(target)
+
     def test_fixed_transparency_background_state(self):
         w = self.window
         self.assertTrue(w.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground))

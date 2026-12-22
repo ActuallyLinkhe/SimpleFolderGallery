@@ -10,7 +10,14 @@ Browse images, PDF pages, animations and videos across a parent folder and all i
 
 ## Download
 
-Visit the [Releases page](https://github.com/ActuallyLinkhe/SimpleFolderGallery/releases), download `Simple Folder Gallery.exe` from an available release and run it directly.
+Visit the [Releases page](https://github.com/ActuallyLinkhe/SimpleFolderGallery/releases) and choose either edition:
+
+- `Simple Folder Gallery.exe`: standalone executable, no installation required.
+- `Simple Folder Gallery Setup.exe`: per-user installer with a customizable destination and optional shortcuts and Windows Explorer context menu entries. The installed edition, like running directly from `gallery.py`, avoids repeated standalone extraction on startup, increasing startup speed.
+
+By default, the installer creates a Start menu shortcut and enables folder context menu entries. Desktop shortcuts and supported-file context menu entries are optional and disabled by default. Updates remember the installation path and selected tasks, and all editions (script, portable exe and installed) share application settings. Uninstalling preserves application settings.
+
+Versioned builds check for newer official releases on startup and offer to open the release page. Dismissing a release suppresses further notifications for that version. This can be disabled under **Options > Check for updates on startup**. No updates are downloaded or installed automatically.
 
 Official releases use the version format `vX.Y.Zr`. Development builds use `vX.Y.Z-NNb` and are published as pre-release everyday.
 
@@ -61,18 +68,37 @@ Animations and videos occupy one gallery page each. They play automatically and 
 
 ## Controls
 
+The following controls use their default bindings. Configurable bindings can be changed under **Options > Keybinds**.
+
 ### Mouse controls
 
 | Input | Action |
 | --- | --- |
 | Left click / Scroll down | Next page |
 | Right click / Scroll up | Previous page |
+| Mouse 5 | Next page |
+| Mouse 4 | Previous page |
 | Ctrl + Scroll | Zoom in or out |
 | Shift + Scroll | Pan vertically |
 | Alt + Scroll | Pan horizontally |
 | Middle mouse button + Drag | Pan image |
 
-Zoom and panning bindings can be changed under **Options > Keybinds**.
+Clicking inside a displayed video toggles playback instead of advancing to the next page. Left- and right-click page navigation can be disabled using **Enable mouse click navigation** under **Options > Keybinds**, without disabling video playback clicks, scrolling or other navigation bindings.
+
+The scroll modifiers and mouse side-button bindings are configurable. Middle mouse button panning is fixed.
+
+### Keyboard controls
+
+| Input | Action |
+| --- | --- |
+| Left / Right | Previous / next page |
+| Down / Up | Decrease / increase video volume by 5% |
+| Space | Play / pause animation or video |
+| Enter | Toggle fullscreen |
+| Ctrl + Plus / Minus | Increase / decrease zoom by 10 percentage points |
+| Ctrl + R | Reset zoom |
+
+The arrow keys and Space playback binding can be changed under **Options > Keybinds**. Ctrl + Equals also increases zoom. Press `Esc` to exit fullscreen.
 
 ### Playback controls
 
@@ -80,17 +106,18 @@ Animations and videos have a playback bar with play/pause, restart, timeline and
 
 | Input | Action |
 | --- | --- |
-| K | Play / pause |
+| K / Space | Play / pause |
 | J / L | Previous / next frame while paused |
 | M | Toggle video mute |
-| Down / Up | Decrease / Increase video volume by 5% |
-| Left / Right | Decrease / Increase video volume by 1% |
+| Down / Up | Decrease / increase video volume by 5% |
 
-The playback shortcuts K, J, L and M can be changed under **Options > Keybinds**. Video frame stepping is approximate. Playback continues in fullscreen and fixed-image mode.
+The playback shortcuts can be changed under **Options > Keybinds**. Video frame stepping is approximate. Playback continues in fullscreen and fixed-image mode.
 
 ### Fixed-image mode
 
 Press `F11` to display only the current image in a movable, resizable window that preserves its aspect ratio. Normal page navigation and zoom controls are disabled in this mode. Drag the image to move the window, double click to maximize it, or press `Esc`, `F11` or right click to exit.
+
+Transparent media can reveal the windows behind the viewer. This behavior is enabled by default and can be disabled under **Options > Transparent background in Fixed Image mode**. Hold `Ctrl` to display a temporary window border, making transparent images easier to locate and resize. This binding is fixed.
 
 
 ## Running / Building from source
@@ -120,13 +147,19 @@ To launch the application, run:
 python gallery.py
 ```
 
-Or, to compile into an executable, run:
+Or, to compile into an executable, run one of the following scripts:
 
-```bat
-build.bat
-```
+| Script | Output |
+| --- | --- |
+| `build.bat` | Both editions |
+| `build_installer.bat` | One-directory build and setup executable |
+| `build_portable.bat` | Standalone executable |
 
-The script uses PyInstaller and the included `SimpleFolderGallery.spec` configuration to produce a Windows executable in the `dist` directory.
+Installer builds require [Inno Setup 7](https://jrsoftware.org/isdl.php). The shared pipeline detects its compiler automatically; if necessary, set `ISCC_PATH` to the full path of `ISCC.exe`. Standalone builds do not require Inno Setup.
+
+All scripts use the shared PyInstaller specification and write their selected outputs to `dist`. Building one edition leaves existing outputs of the other edition untouched; those files may belong to an earlier build. Local builds default to `source`; set `GALLERY_VERSION` before compilation to override it.
+
+Run automated tests with `tests.bat`. Official releases and development builds compile both editions through GitHub Actions. Daily pre-releases reuse validated development artifacts.
 
 ## Contributing
 

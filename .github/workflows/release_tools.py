@@ -4,6 +4,8 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+import shutil
 from pathlib import Path
 
 REPO = os.environ.get('GITHUB_REPOSITORY', '')
@@ -126,6 +128,22 @@ def changelog(previous, sha, tag):
     Path('release-notes.md').write_text('\n'.join(notes)+'\n',encoding='utf-8')
 
 
+def validate_artifact(directory, expected):
+    """Reject mismatched artifacts; skip valid legacy standalone-only builds."""
+    info = json.loads((directory / 'artifact-info.json').read_text(encoding='utf-8'))
+    if info != expected:
+        raise RuntimeError('Artifact metadata does not match selected run')
+    standalone = directory / 'dist' / 'Simple Folder Gallery.exe'
+    setup = directory / 'dist' / 'Simple Folder Gallery Setup.exe'
+    if not standalone.is_file() or not standalone.stat().st_size:
+        raise RuntimeError('Missing or empty standalone executable')
+    if not setup.exists():
+        return False
+    if not setup.is_file() or not setup.stat().st_size:
+        raise RuntimeError('Invalid installer executable')
+    return True
+
+
 def publish():
     releases = pages('releases')
     release = official(releases)
@@ -152,11 +170,15 @@ def publish():
                 continue
             if any(x['tag_name']==tag for x in releases) or run('git','ls-remote','--tags','origin',f'refs/tags/{tag}'):
                 raise RuntimeError(f'Unexpected existing tag or release: {tag}')
-            run('gh','run','download',str(r['id']),'--name',tag,'--dir','downloaded','--repo',REPO)
-            info = json.loads(Path('downloaded/artifact-info.json').read_text(encoding='utf-8'))
             expected = dict(version=tag,base_release=base,build_number=int(match.group(1)),commit=sha,run_id=r['id'])
-            if info != expected or not Path('downloaded/dist/Simple Folder Gallery.exe').is_file():
-                raise RuntimeError('Artifact metadata or executable does not match selected run')
+            with tempfile.TemporaryDirectory(dir='.') as temp:
+                run('gh','run','download',str(r['id']),'--name',tag,'--dir',temp,'--repo',REPO)
+                if not validate_artifact(Path(temp), expected):
+                    print(f'Skipping legacy standalone-only artifact {tag}')
+                    continue
+                if Path('downloaded').exists():
+                    raise RuntimeError('Unexpected existing download directory')
+                shutil.copytree(temp, 'downloaded')
             changelog(previous,sha,tag)
             env(PUBLISH_VERSION=tag,PUBLISH_SHA=sha)
             print(f'Publishing {tag} from {sha}')

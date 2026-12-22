@@ -1,8 +1,7 @@
 @echo off
 cd /d "%~dp0"
-
-set "GALLERY_VERSION=source"
-
-python -m PyInstaller --clean --noconfirm SimpleFolderGallery.spec
-
+setlocal
+python build_pipeline.py both
+set "BUILD_EXIT=%ERRORLEVEL%"
 pause
+exit /b %BUILD_EXIT%

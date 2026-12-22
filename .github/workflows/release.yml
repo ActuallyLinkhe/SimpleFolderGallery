@@ -89,11 +89,17 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: python -m unittest discover -s tests -v
 
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup installation failed." }
+
       - name: Build
         env:
           GALLERY_VERSION: ${{ env.RELEASE_TAG }}
           GH_TOKEN: ${{ github.token }}
-        run: python -m PyInstaller --clean --noconfirm SimpleFolderGallery.spec
+        run: python build_pipeline.py both
 
       - name: Generate changelog
         run: python .github/workflows/release_tools.py changelog
@@ -104,6 +110,8 @@ jobs:
           tag_name: ${{ env.RELEASE_TAG }}
           target_commitish: ${{ github.sha }}
           name: ${{ env.RELEASE_TAG }}
-          files: dist/Simple Folder Gallery.exe
+          files: |
+            dist/Simple Folder Gallery.exe
+            dist/Simple Folder Gallery Setup.exe
           body_path: release-notes.md
           fail_on_unmatched_files: true
