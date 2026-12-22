@@ -19,7 +19,7 @@ By default, the installer creates a Start menu shortcut and enables folder conte
 
 Versioned builds check for newer official releases on startup and offer to open the release page. Dismissing a release suppresses further notifications for that version. This can be disabled under **Options > Check for updates on startup**. No updates are downloaded or installed automatically.
 
-Official releases use the version format `vX.Y.Zr`. Development builds use `vX.Y.Z-NNb` and are published as pre-release everyday.
+Official releases use the version format `vX.Y.Zr`. Development builds use `vX.Y.Z-NNb` and are published as pre-releases weekly (Monday at 03:00 UTC), or manually through GitHub Actions.
 
 ## Getting started
 
@@ -159,7 +159,7 @@ Installer builds require [Inno Setup 7](https://jrsoftware.org/isdl.php). The sh
 
 All scripts use the shared PyInstaller specification and write their selected outputs to `dist`. Building one edition leaves existing outputs of the other edition untouched; those files may belong to an earlier build. Local builds default to `source`; set `GALLERY_VERSION` before compilation to override it.
 
-Run automated tests with `tests.bat`. Official releases and development builds compile both editions through GitHub Actions. Daily pre-releases reuse validated development artifacts.
+Run automated tests with `tests.bat`. Official releases and development builds compile both editions through GitHub Actions. Weekly and manually triggered pre-releases reuse validated development artifacts, which are retained for 14 days.
 
 ## Contributing
 

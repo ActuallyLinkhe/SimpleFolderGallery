@@ -51,6 +51,6 @@ jobs:
             dist/Simple Folder Gallery.exe
             dist/Simple Folder Gallery Setup.exe
             artifact-info.json
-          retention-days: 7
+          retention-days: 14
           if-no-files-found: error
           overwrite: true

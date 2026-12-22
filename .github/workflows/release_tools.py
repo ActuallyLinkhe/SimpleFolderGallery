@@ -1,4 +1,4 @@
-"""Shared development build and daily publication logic."""
+"""Shared development build and weekly and manual publication logic."""
 import json
 import os
 import re
